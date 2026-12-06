@@ -5,6 +5,19 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      app_bundle_id:
+        description: "宿主 App Bundle ID（留空用 Config/Signing.xcconfig 的默认值）"
+        required: false
+        default: ""
+      ext_bundle_id:
+        description: "隧道扩展 Bundle ID（留空则 <app_bundle_id>.tunnel）"
+        required: false
+        default: ""
+      app_group_id:
+        description: "App Group（留空用默认值）"
+        required: false
+        default: ""
 
 concurrency:
   group: ios-${{ github.ref }}
@@ -86,6 +99,28 @@ jobs:
         working-directory: ios
         run: xcodegen generate --spec project.yml
 
+      - name: Resolve identity
+        id: identity
+        env:
+          APP_ID_INPUT: ${{ inputs.app_bundle_id }}
+          EXT_ID_INPUT: ${{ inputs.ext_bundle_id }}
+          GROUP_INPUT: ${{ inputs.app_group_id }}
+          APP_ID_VAR: ${{ vars.APP_BUNDLE_ID }}
+          EXT_ID_VAR: ${{ vars.EXT_BUNDLE_ID }}
+          GROUP_VAR: ${{ vars.APP_GROUP_ID }}
+        run: |
+          app_id="${APP_ID_INPUT:-${APP_ID_VAR:-cn.openp2p.ios}}"
+          ext_id="${EXT_ID_INPUT:-${EXT_ID_VAR:-${app_id}.tunnel}}"
+          group="${GROUP_INPUT:-${GROUP_VAR:-group.cn.openp2p.ios}}"
+          {
+            echo "app_bundle_id=$app_id"
+            echo "ext_bundle_id=$ext_id"
+            echo "app_group_id=$group"
+          } >> "$GITHUB_OUTPUT"
+          echo "APP:   $app_id"
+          echo "EXT:   $ext_id"
+          echo "GROUP: $group"
+
       - name: Build for simulator
         run: |
           set -o pipefail
@@ -96,6 +131,9 @@ jobs:
             -sdk iphonesimulator \
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath build/DerivedData \
+            APP_BUNDLE_ID="${{ steps.identity.outputs.app_bundle_id }}" \
+            EXT_BUNDLE_ID="${{ steps.identity.outputs.ext_bundle_id }}" \
+            APP_GROUP_ID="${{ steps.identity.outputs.app_group_id }}" \
             CODE_SIGNING_ALLOWED=NO \
             build
 
@@ -109,6 +147,9 @@ jobs:
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
+            APP_BUNDLE_ID="${{ steps.identity.outputs.app_bundle_id }}" \
+            EXT_BUNDLE_ID="${{ steps.identity.outputs.ext_bundle_id }}" \
+            APP_GROUP_ID="${{ steps.identity.outputs.app_group_id }}" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
