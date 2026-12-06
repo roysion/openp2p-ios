@@ -62,14 +62,14 @@ struct AppEditorView: View {
     private var targetCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             label(L10n.s("名称", "Name"), hint: L10n.s("留空则用「节点:端口」", "Empty = peer:port"))
-            TextField("", text: $appName, prompt: Text("Office-PC RDP").foregroundStyle(.white.opacity(0.25)))
+            TextField("", text: $appName, prompt: Text("Office-PC RDP").foregroundColor(.white.opacity(0.25)))
                 .padding(12)
                 .background(fieldBackground)
 
             label(L10n.s("对端节点", "Peer node"), hint: nil)
             if peers.isEmpty {
                 TextField("", text: $peerNode,
-                          prompt: Text(L10n.s("输入节点名（需与对端一致）", "Peer node name")).foregroundStyle(.white.opacity(0.25)))
+                          prompt: Text(L10n.s("输入节点名（需与对端一致）", "Peer node name")).foregroundColor(.white.opacity(0.25)))
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .font(.system(size: 15, design: .monospaced))
@@ -117,7 +117,7 @@ struct AppEditorView: View {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 6) {
                     label(L10n.s("本机监听端口", "Local port"), hint: nil)
-                    TextField("", text: $srcPort, prompt: Text("23389").foregroundStyle(.white.opacity(0.25)))
+                    TextField("", text: $srcPort, prompt: Text("23389").foregroundColor(.white.opacity(0.25)))
                         .keyboardType(.numberPad)
                         .font(.system(size: 15, design: .monospaced))
                         .padding(12)
@@ -125,7 +125,7 @@ struct AppEditorView: View {
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     label(L10n.s("目标端口", "Target port"), hint: nil)
-                    TextField("", text: $dstPort, prompt: Text("3389").foregroundStyle(.white.opacity(0.25)))
+                    TextField("", text: $dstPort, prompt: Text("3389").foregroundColor(.white.opacity(0.25)))
                         .keyboardType(.numberPad)
                         .font(.system(size: 15, design: .monospaced))
                         .padding(12)
@@ -134,7 +134,7 @@ struct AppEditorView: View {
             }
 
             label(L10n.s("目标地址", "Target host"), hint: L10n.s("对端节点所在网络里能访问到的地址", "Address reachable from the peer"))
-            TextField("", text: $dstHost, prompt: Text("127.0.0.1").foregroundStyle(.white.opacity(0.25)))
+            TextField("", text: $dstHost, prompt: Text("127.0.0.1").foregroundColor(.white.opacity(0.25)))
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .keyboardType(.URL)
@@ -178,7 +178,7 @@ struct AppEditorView: View {
             if !localOnly {
                 label(L10n.s("允许的来源网段", "Allowed source CIDRs"),
                       hint: L10n.s("逗号分隔，例如 192.168.0.0/16", "Comma separated, e.g. 192.168.0.0/16"))
-                TextField("", text: $whitelist, prompt: Text("192.168.0.0/16").foregroundStyle(.white.opacity(0.25)))
+                TextField("", text: $whitelist, prompt: Text("192.168.0.0/16").foregroundColor(.white.opacity(0.25)))
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .font(.system(size: 14, design: .monospaced))

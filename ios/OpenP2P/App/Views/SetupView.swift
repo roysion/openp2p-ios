@@ -111,7 +111,7 @@ struct SetupView: View {
                 .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.06)))
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.cardStroke, lineWidth: 1))
             } else {
-                TextField("", text: $token, prompt: Text("1234567890").foregroundStyle(.white.opacity(0.25)))
+                TextField("", text: $token, prompt: Text("1234567890").foregroundColor(.white.opacity(0.25)))
                     .keyboardType(.numberPad)
                     .textContentType(.oneTimeCode)
                     .font(.system(size: 16, design: .monospaced))
@@ -121,7 +121,7 @@ struct SetupView: View {
             }
 
             fieldLabel(L10n.s("节点名", "Node name"), hint: L10n.s("至少 8 个字符，网络内唯一", "8+ characters, unique in the network"))
-            TextField("", text: $nodeName, prompt: Text("iphone-ios").foregroundStyle(.white.opacity(0.25)))
+            TextField("", text: $nodeName, prompt: Text("iphone-ios").foregroundColor(.white.opacity(0.25)))
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .font(.system(size: 16, design: .monospaced))
@@ -130,7 +130,7 @@ struct SetupView: View {
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.cardStroke, lineWidth: 1))
 
             fieldLabel(L10n.s("显示名称", "Display name"), hint: nil)
-            TextField("", text: $displayName, prompt: Text(L10n.s("我的设备", "My device")).foregroundStyle(.white.opacity(0.25)))
+            TextField("", text: $displayName, prompt: Text(L10n.s("我的设备", "My device")).foregroundColor(.white.opacity(0.25)))
                 .padding(12)
                 .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.06)))
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.cardStroke, lineWidth: 1))

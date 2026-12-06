@@ -79,7 +79,7 @@ final class TunnelController: NSObject, ObservableObject {
         do {
             let manager = try await installManager(profile: profile, token: token)
             self.manager = manager
-            manager.connection.startVPNTunnel()
+            try manager.connection.startVPNTunnel()
             status = manager.connection.status
         } catch {
             // Missing entitlement / user denied the VPN profile lands here.
