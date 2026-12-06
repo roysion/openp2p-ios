@@ -28,6 +28,34 @@ final class AppModel: ObservableObject {
     @Published private(set) var downRate: Double = 0
     @Published private(set) var trafficHistory: [TrafficSample] = []
 
+    /// How the core runs on this device.
+    /// - vpn: inside the Network Extension (needs a profile for the appex)
+    /// - forward: inside the app process, port forwarding only, no profile needed
+    enum RunMode: String, CaseIterable, Identifiable {
+        case vpn
+        case forward
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .vpn: return L10n.s("VPN 模式（组网 + 转发）", "VPN mode (SDWAN + forwards)")
+            case .forward: return L10n.s("仅转发模式（无需扩展权限）", "Forward-only (no extension needed)")
+            }
+        }
+        var detail: String {
+            switch self {
+            case .vpn: return L10n.s("核心跑在 Network Extension 里，需要两份描述文件",
+                                     "Core runs in the Network Extension; needs two profiles")
+            case .forward: return L10n.s("核心跑在 App 内，只能做端口转发，App 进入后台会暂停",
+                                         "Core runs in the app; forwards only, pauses in background")
+            }
+        }
+    }
+
+    @Published var runMode: RunMode {
+        didSet { UserDefaults.standard.set(runMode.rawValue, forKey: AppModel.runModeKey) }
+    }
+
     @Published var biometricsRequired: Bool {
         didSet { UserDefaults.standard.set(biometricsRequired, forKey: AppModel.biometricsKey) }
     }
@@ -36,15 +64,18 @@ final class AppModel: ObservableObject {
     @Published private(set) var onDemand: OnDemandConfig = OnDemandConfig.load()
 
     let tunnel = TunnelController()
+    private let forwardCore = ForwardCore()
     private let store = ProfileStore()
     private var pollTask: Task<Void, Never>?
     private var statusCancellable: AnyCancellable?
 
     private static let biometricsKey = "security.requireBiometrics"
+    private static let runModeKey = "core.runMode"
     private static let historyLength = 60          // 60 samples x 2s = 2 minutes
     private var lastCounters: (rx: Int64, tx: Int64, uptime: Int64)?
 
     init() {
+        runMode = RunMode(rawValue: UserDefaults.standard.string(forKey: AppModel.runModeKey) ?? "") ?? .vpn
         biometricsRequired = UserDefaults.standard.bool(forKey: AppModel.biometricsKey)
         onDemand = OnDemandConfig.load()
         store.load()
@@ -81,6 +112,14 @@ final class AppModel: ObservableObject {
     }
 
     private func tick() async {
+        if runMode == .forward {
+            if forwardCore.isRunning {
+                let snap = forwardCore.status()
+                if snap != snapshot { apply(snapshot: snap) }
+                await refreshApps()
+            }
+            return
+        }
         if let profile = activeProfile,
            let snap = AppGroup.read(StatusSnapshot.self, from: AppGroup.statusURL(profile.id)) {
             if snap != snapshot { apply(snapshot: snap) }
@@ -257,24 +296,77 @@ final class AppModel: ObservableObject {
 
         do {
             let token = try currentToken(for: profile, context: context)
-            await tunnel.connect(profile: profile, token: token)
-            if let error = tunnel.lastError { show(error) }
+            if runMode == .forward {
+                try forwardCore.start(config: AppModel.forwardConfig(profile: profile, token: token))
+                await refreshApps()
+                show(L10n.s("仅转发已启动，保持 App 在前台", "Forwarding started — keep the app open"))
+            } else {
+                await tunnel.connect(profile: profile, token: token)
+                if let error = tunnel.lastError { show(error) }
+            }
         } catch {
             show(error.localizedDescription)
         }
     }
 
     func disconnect() async {
-        await tunnel.disconnect()
+        if runMode == .forward {
+            forwardCore.stop()
+            apps = offlineApps()
+        } else {
+            await tunnel.disconnect()
+        }
         resetRates()
     }
 
-    var isConnected: Bool { tunnel.isConnected }
-    var statusLabel: String { tunnel.statusLabel }
+    /// Switches how the core runs. Stops whatever is running first, because the
+    /// two modes must never host the core at the same time.
+    func setRunMode(_ mode: RunMode) async {
+        guard mode != runMode else { return }
+        await disconnect()
+        runMode = mode
+        snapshot = .empty
+        apps = offlineApps()
+        show(mode == .forward
+             ? L10n.s("已切换到仅转发模式", "Switched to forward-only mode")
+             : L10n.s("已切换到 VPN 模式", "Switched to VPN mode"))
+    }
+
+    /// TunnelConfig for the in-app core: same profile directory as the extension
+    /// so the forward list is shared between the two modes.
+    static func forwardConfig(profile: Profile, token: String) -> TunnelConfig {
+        TunnelConfig(profileID: profile.id,
+                     baseDir: AppGroup.profileDirectory(profile.id).path,
+                     token: token,
+                     nodeName: profile.nodeName,
+                     serverHost: profile.serverHost,
+                     serverPort: profile.serverPort,
+                     shareBandwidth: profile.shareBandwidth,
+                     logLevel: profile.logLevel,
+                     ipv6Translation: nil,
+                     portForwardOnlyFallback: true)
+    }
+
+    var isConnected: Bool {
+        runMode == .forward ? forwardCore.isRunning : tunnel.isConnected
+    }
+
+    var statusLabel: String {
+        if runMode == .forward {
+            return forwardCore.isRunning
+                ? L10n.s("仅转发运行中", "Forwarding")
+                : L10n.s("未连接", "Disconnected")
+        }
+        return tunnel.statusLabel
+    }
 
     // MARK: - Port forwards
 
     private func refreshApps() async {
+        if runMode == .forward {
+            apps = forwardCore.isRunning ? forwardCore.apps() : offlineApps()
+            return
+        }
         if tunnel.isConnected,
            let data = await tunnel.send(action: "apps"),
            let list = try? JSONDecoder().decode([ForwardRuntime].self, from: data) {
@@ -310,6 +402,16 @@ final class AppModel: ObservableObject {
 
     func addApp(_ app: ForwardApp) async {
         guard let profile = activeProfile else { return }
+        if runMode == .forward {
+            do {
+                try forwardCore.addApp(app)
+                show(L10n.s("已添加端口转发", "Forward added"))
+            } catch {
+                show(error.localizedDescription)
+            }
+            await refreshApps()
+            return
+        }
         if tunnel.isConnected {
             let payload = ["json": Self.encode(app)]
             if let data = await tunnel.send(action: "addApp", payload: payload),
@@ -341,6 +443,12 @@ final class AppModel: ObservableObject {
     func deleteForward(protocolName: String, srcPort: Int, silent: Bool) async {
         guard let profile = activeProfile else { return }
         let payload = ["protocol": protocolName, "srcPort": "\(srcPort)"]
+        if runMode == .forward {
+            forwardCore.deleteApp(protocolName: protocolName, srcPort: srcPort)
+            await refreshApps()
+            if !silent { show(L10n.s("已删除", "Deleted")) }
+            return
+        }
         if tunnel.isConnected {
             _ = await tunnel.send(action: "deleteApp", payload: payload)
             await refreshApps()
@@ -356,6 +464,12 @@ final class AppModel: ObservableObject {
         let payload = ["protocol": app.protocolName,
                        "srcPort": "\(app.srcPort)",
                        "enabled": enabled ? "1" : "0"]
+        if runMode == .forward {
+            forwardCore.setEnabled(protocolName: app.protocolName, srcPort: app.srcPort, enabled: enabled)
+            await refreshApps()
+            show(enabled ? L10n.s("已启用", "Enabled") : L10n.s("已停用", "Disabled"))
+            return
+        }
         if tunnel.isConnected {
             _ = await tunnel.send(action: "setEnabled", payload: payload)
             await refreshApps()
@@ -421,6 +535,10 @@ final class AppModel: ObservableObject {
     // MARK: - Logs
 
     func loadLog() async {
+        if runMode == .forward, forwardCore.isRunning {
+            logText = forwardCore.logTail()
+            return
+        }
         if tunnel.isConnected,
            let data = await tunnel.send(action: "log", payload: ["maxBytes": "98304"]),
            let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

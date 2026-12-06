@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -410,3 +411,27 @@ func IOSSetIPv6Translate(enabled bool, prefix, localIPv4 string) error {
 	}
 	return SetNAT46(prefix, localIPv4, true)
 }
+
+// ---- forward-only mode ---------------------------------------------------
+//
+// The App Store distribution of this client normally runs the core inside a
+// Network Extension, which owns the tun interface. A provisioning profile that
+// carries only one App ID cannot sign the extension target, and then the only
+// way to ship something usable is to run the core *inside the app* and use it
+// for port forwarding only (the app may listen on 127.0.0.1 without any
+// entitlement). In that mode the SDWAN tun device must not be created at all,
+// otherwise the core would try to push packets into a tunnel nobody drains.
+
+var iosTunDisabled atomic.Bool
+
+// IOSSetTunless disables tun creation (forward-only mode).
+func IOSSetTunless(disabled bool) {
+	iosTunDisabled.Store(disabled)
+	if disabled {
+		gLog.i("ios: tun disabled (forward-only mode)")
+	} else {
+		gLog.i("ios: tun enabled (vpn mode)")
+	}
+}
+
+func iosTunIsDisabled() bool { return iosTunDisabled.Load() }

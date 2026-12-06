@@ -16,6 +16,11 @@ struct DashboardView: View {
                 Theme.background
                 ScrollView {
                     VStack(spacing: 16) {
+                        if model.runMode == .forward {
+                            hint(L10n.s("仅转发模式", "Forward-only mode"),
+                                 L10n.s("核心跑在 App 进程内：端口转发可用，SDWAN 组网（虚拟 IP、访问对端内网）需要 Network Extension。App 进入后台会被系统挂起，长连接会断。",
+                                        "The core runs inside the app: forwards work, SDWAN routing needs a Network Extension. iOS suspends the app in the background, so long-lived connections drop."))
+                        }
                         hero
                         TrafficCard()
                         stats

@@ -12,6 +12,7 @@ struct SettingsView: View {
     @State private var biometricsToggle = false
     @State private var biometricBusy = false
     @State private var ipv6Translation = false
+    @State private var runModeDraft: AppModel.RunMode = .vpn
     @State private var onDemandMode: OnDemandConfig.Mode = .off
     @State private var ssidDraft = ""
 
@@ -24,6 +25,7 @@ struct SettingsView: View {
                         profileSection
                         deviceSection
                         securitySection
+                        modeSection
                         networkSection
                         onDemandSection
                         interfaceSection
@@ -269,6 +271,40 @@ struct SettingsView: View {
         .glassCard(padding: 16)
     }
 
+    // MARK: - Run mode
+
+    private var modeSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionHeader(title: L10n.s("运行模式", "Run mode"), trailing: nil)
+
+            Picker("", selection: $runModeDraft) {
+                ForEach(AppModel.RunMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+            .onChange(of: runModeDraft) { newValue in
+                guard newValue != model.runMode else { return }
+                Task { await model.setRunMode(newValue) }
+            }
+
+            Text(runModeDraft.detail)
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.4))
+                .fixedSize(horizontal: false, vertical: true)
+
+            if runModeDraft == .vpn {
+                Text(L10n.s("VPN 模式需要签名时提供两份描述文件（主 App + .tunnel）。只有一份时请用仅转发模式。",
+                            "VPN mode needs two provisioning profiles (host app + .tunnel). With a single profile use forward-only."))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.35))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .glassCard(padding: 16)
+    }
+
     // MARK: - Network behaviour
 
     private var networkSection: some View {
@@ -475,6 +511,7 @@ struct SettingsView: View {
         biometricsToggle = model.biometricsRequired
         ipv6Translation = profile.ipv6Translation
         onDemandMode = model.onDemand.mode
+        runModeDraft = model.runMode
     }
 }
 

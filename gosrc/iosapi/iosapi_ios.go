@@ -127,6 +127,10 @@ func Call(request string) (out string) {
 	case "log":
 		return okString(core.IOSLogTail(argInt(env, "maxBytes", 96*1024)))
 
+	case "setTunless":
+		core.IOSSetTunless(argBool(env, "disabled", false))
+		return okNil()
+
 	case "setIPv6Translate":
 		enabled := argBool(env, "enabled", false)
 		if err := core.IOSSetIPv6Translate(enabled, argString(env, "prefix"), argString(env, "localIPv4")); err != nil {

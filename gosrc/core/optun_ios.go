@@ -59,6 +59,11 @@ func StopIOSTun() {
 
 func (t *optun) Start(localAddr string, detail *SDWANInfo) error {
 	// The interface is created by the system; nothing to open here.
+	if iosTunIsDisabled() {
+		// Forward-only mode: the host (the app process) has no packet tunnel,
+		// so refuse to pretend we own one. sdwan.init logs this and stays off.
+		return errors.New("tun unavailable: forward-only mode")
+	}
 	t.tunName = tunIfaceName
 	return nil
 }
