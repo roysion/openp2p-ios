@@ -95,11 +95,16 @@ Swift 校验，接口越少越不容易漂移。`ios/OpenP2P/Tunnel/GoBridge.swi
 3. `xcodegen generate` → `xcodebuild`（模拟器 + 真机未签名归档）
 4. 产物：`OpenP2P-unsigned.ipa`、`OpenP2P.xcarchive`、`OpenP2PGo.xcframework`
 
+> **注意**：GitHub 的 macOS runner 需要账号具备相应权限（账单里要能计费；全新账号/未添加支付方式的账号
+> 会表现为「macOS 任务刚创建就被取消、runner 为空」）。若遇到这种情况，去
+> `Settings → Billing and plans` 添加支付方式或提高 spending limit 后重跑；
+> Ubuntu runner（Go 自检）不受影响，会正常通过。
+
 未签名 ipa 需要用你自己的证书重签后才能装（AltStore / Sideloadly / Apple Configurator）。
 
-**签名安装（可选）**：在仓库 Secrets 里配置
+**签名安装（可选）**：签名任务在单独的 `ios-signed.yml`（手动触发），Secrets 需要
 `BUILD_CERTIFICATE_BASE64`、`P12_PASSWORD`、`KEYCHAIN_PASSWORD`、`PROVISIONING_PROFILE_BASE64`、`TEAM_ID`，
-`Signed ipa` 任务就会出一个可直接安装的 `OpenP2P-signed.ipa`。
+产出可直接安装的 `OpenP2P-signed.ipa`。之所以单独一个 workflow：GitHub 不允许在 job 级 `if` 里引用 `secrets`。
 
 ### 4.2 本机 macOS 构建
 
