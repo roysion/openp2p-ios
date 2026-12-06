@@ -66,5 +66,10 @@ echo
 echo "built $OUT_DIR/OpenP2PGo.xcframework"
 ls -la "$OUT_DIR/OpenP2PGo.xcframework"
 echo
-echo "Generated selectors (should be call/readPacket/writePacket):"
-grep -E '^[-+] \(' "$OUT_DIR/OpenP2PGo.xcframework"/ios-arm64/OpenP2PGo.framework/Headers/OpenP2PGo.objc.h || true
+echo "Generated selectors:"
+hdr=$(find "$OUT_DIR/OpenP2PGo.xcframework" -name '*.objc.h' -path '*ios-arm64/*' | head -n1)
+if [ -n "$hdr" ]; then
+  grep -E '^FOUNDATION_EXPORT|^[-+] \(' "$hdr" || true
+else
+  echo "  (no header found under the ios-arm64 slice)"
+fi
