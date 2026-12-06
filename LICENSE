@@ -13,6 +13,8 @@ Files added or modified for iOS in this repository:
     gosrc/core/optun_ios.go          (new)
     gosrc/core/ios_support.go        (new)
     gosrc/core/bandwidth.go          (new, byte counters)
+    gosrc/core/ios_nat46.go          (new, stateless IPv6<->IPv4 translation)
+    gosrc/core/ios_nat46_test.go     (new, translation tests)
     gosrc/core/optun_darwin.go       (build tag: darwin && !ios)
     gosrc/core/optun.go              (nil-safe tun Stop)
     gosrc/core/common.go             (isIOS / isMobile helpers)

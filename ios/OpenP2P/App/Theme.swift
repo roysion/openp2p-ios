@@ -247,3 +247,35 @@ struct ProtocolBadge: View {
             )
     }
 }
+
+/// Horizontal chip list with a delete affordance, used for SSID lists.
+struct FlowChips: View {
+    var items: [String]
+    var onRemove: (String) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(items, id: \.self) { item in
+                    HStack(spacing: 6) {
+                        Text(item)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.85))
+                        Button {
+                            onRemove(item)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.45))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Color.white.opacity(0.07)))
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+                }
+            }
+        }
+    }
+}

@@ -64,23 +64,45 @@ func (t *optun) Start(localAddr string, detail *SDWANInfo) error {
 }
 
 func (t *optun) Read(bufs [][]byte, sizes []int, offset int) (n int, err error) {
-	select {
-	case pkt := <-IOSReadTun:
-		if len(pkt) > cap(bufs[0])-offset {
-			return 0, errors.New("read tun overflow")
+	for {
+		select {
+		case pkt := <-IOSReadTun:
+			// Optional NAT46: IPv6 packets addressed into our ULA are rewritten
+			// into IPv4 for the core, in place (the IPv4 header is smaller).
+			// Anything we cannot translate is dropped, never handed to the
+			// core half-formed.
+			if cfg := currentNAT46(); cfg.enabled && len(pkt) >= 40 && pkt[0]>>4 == 6 {
+				l, ok := cfg.v6ToV4(pkt, pkt)
+				if !ok {
+					continue
+				}
+				pkt = pkt[:l]
+			}
+			if len(pkt) > cap(bufs[0])-offset {
+				return 0, errors.New("read tun overflow")
+			}
+			copy(bufs[0][offset:], pkt)
+			sizes[0] = len(pkt)
+			CountTunRx(len(pkt))
+			return 1, nil
+		case <-IOSStopTun:
+			return 0, errors.New("tun stopped")
 		}
-		copy(bufs[0][offset:], pkt)
-		sizes[0] = len(pkt)
-		CountTunRx(len(pkt))
-		return 1, nil
-	case <-IOSStopTun:
-		return 0, errors.New("tun stopped")
 	}
 }
 
 func (t *optun) Write(bufs [][]byte, offset int) (int, error) {
-	pkt := make([]byte, len(bufs[0])-offset)
-	copy(pkt, bufs[0][offset:])
+	// +40 leaves room for the IPv6 header when NAT46 rewrites a reply.
+	pkt := make([]byte, len(bufs[0])-offset+40)
+	n := copy(pkt, bufs[0][offset:])
+	pkt = pkt[:n]
+
+	if cfg := currentNAT46(); cfg.enabled && n >= 20 && pkt[0]>>4 == 4 {
+		if l, ok := cfg.v4ToV6(pkt, pkt[:n+20]); ok {
+			pkt = pkt[:l]
+		}
+	}
+
 	select {
 	case IOSWriteTun <- pkt:
 		CountTunTx(len(pkt))

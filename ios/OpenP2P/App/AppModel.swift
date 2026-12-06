@@ -32,6 +32,8 @@ final class AppModel: ObservableObject {
         didSet { UserDefaults.standard.set(biometricsRequired, forKey: AppModel.biometricsKey) }
     }
     @Published var toast: String?
+    /// On-demand rule set, mirrored from the App Group so the UI can edit it.
+    @Published private(set) var onDemand: OnDemandConfig = OnDemandConfig.load()
 
     let tunnel = TunnelController()
     private let store = ProfileStore()
@@ -44,6 +46,7 @@ final class AppModel: ObservableObject {
 
     init() {
         biometricsRequired = UserDefaults.standard.bool(forKey: AppModel.biometricsKey)
+        onDemand = OnDemandConfig.load()
         store.load()
         profiles = store.profiles
         activeProfile = store.active
@@ -383,6 +386,27 @@ final class AppModel: ObservableObject {
             _ = await tunnel.send(action: "setNodeName", payload: ["name": sanitized])
         }
         show(L10n.s("节点名已更新，重连后生效", "Node name updated — reconnect to apply"))
+    }
+
+    /// Toggles the client-side IPv6 -> IPv4 translation for the active profile.
+    func setIPv6Translation(_ enabled: Bool) async {
+        guard var profile = activeProfile else { return }
+        profile.ipv6Translation = enabled
+        saveProfile(profile)
+        if tunnel.isConnected {
+            _ = await tunnel.send(action: "setIPv6Translate", payload: ["enabled": enabled ? "1" : "0"])
+        }
+        show(enabled ? L10n.s("已开启 IPv6 转换（实验）", "IPv6 translation on (experimental)")
+                     : L10n.s("已关闭 IPv6 转换", "IPv6 translation off"))
+    }
+
+    /// Persists and applies on-demand rules; no tunnel restart is required.
+    func updateOnDemand(_ config: OnDemandConfig) async {
+        config.save()
+        onDemand = config
+        await tunnel.applyOnDemandRules()
+        show(config.isEnabled ? L10n.s("自动连接规则已生效", "On-demand rules applied")
+                              : L10n.s("自动连接已关闭", "On-demand disabled"))
     }
 
     func applyShareBandwidth(_ mbps: Int) async {

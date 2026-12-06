@@ -388,3 +388,25 @@ func IOSLogTail(maxBytes int) string {
 	n, _ := f.Read(buf)
 	return string(buf[:n])
 }
+
+// IOSSetIPv6Translate turns the stateless ULA-to-IPv4 translation on or off.
+//
+// openp2p's SDWAN membership is IPv4-only, so an IPv6 packet for a peer ULA has
+// nowhere to go without this. When disabled (the default) those packets are
+// dropped in the tunnel and IPv6 is effectively unused.
+func IOSSetIPv6Translate(enabled bool, prefix, localIPv4 string) error {
+	if !enabled {
+		return SetNAT46("", "", false)
+	}
+	if localIPv4 == "" {
+		if GNetwork != nil && GNetwork.sdwan != nil && GNetwork.sdwan.virtualIP != nil {
+			if ip := GNetwork.sdwan.virtualIP.IP; ip != nil {
+				localIPv4 = ip.String()
+			}
+		}
+	}
+	if localIPv4 == "" {
+		return errors.New("nat46: virtual IPv4 unknown (no SDWAN membership yet)")
+	}
+	return SetNAT46(prefix, localIPv4, true)
+}

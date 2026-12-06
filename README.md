@@ -19,12 +19,13 @@ iOS 客户端。功能对齐桌面端与 Android 端：**SDWAN 组网（VPN 模�
 | --- | --- |
 | SDWAN 组网 | 设备拿到 SDWAN 虚拟 IP，可直接访问其它节点的虚拟 IP，以及节点声明的内网网段（如 `192.168.24.0/22`） |
 | 分流式 VPN | 只把虚拟网段 + 各节点 resource 路由进隧道，其余流量继续走 Wi-Fi/蜂窝，不拖慢日常上网 |
-| 隧道内 IPv6 | 每个网络分配一个 ULA `/64`（由网关 CIDR 推导），本机地址由虚拟 IPv4 映射而来，如 `fd1a:2b3c:4d5e::a02:305`；只把该 `/64` 导入隧道，v6 不外泄 |
+| 隧道内 IPv6 | 每个网络分配一个 ULA `/64`（由网关 CIDR 推导），本机地址由虚拟 IPv4 映射而来，如 `fd1a:2b3c:4d5e::a02:305`；只把该 `/64` 导入隧道，v6 不外泄，并可选开启**无状态 v6↔v4 转换**让 ULA 地址真正可用 |
 | P2PApp 端口转发 | 在 iOS 本地监听 `127.0.0.1:<端口>`，把对端节点的 SSH / RDP / HTTP / VNC 映射到手机上，任何 App（浏览器、SSH 客户端）都能直连 |
 | 应用管理 | 增删改转发规则、启停、编辑目标地址、白名单、强制中转 |
 | 状态显示 | 虚拟 IP / 隧道内 IPv6、网关、MTU、NAT 类型、同网段成员、每条转发的链路类型（直连 / 打洞 / 中转）与状态 |
 | 实时速率 | 上下行速率 + 最近 2 分钟曲线 + 会话累计流量；字节计数在 Go 核心侧，不靠 UI 估算 |
 | 安全 | Token 只存在钥匙串；可开 Face ID / Touch ID 封存，连接前与查看 Token 时都要验证 |
+| 自动连接 | 按需启动（on-demand）：任意 Wi-Fi 自动连、指定 Wi-Fi 名单自动连、或蜂窝网下自动断开 |
 | 多配置 | 多个 token / 多套节点名，一键切换（例如公司网络与家里网络） |
 | 诊断 | 客户端日志按级别着色、可分享导出；一键查看核心版本、NAT 类型、公网 IP |
 
@@ -169,10 +170,10 @@ python scripts/publish.py --token <PAT> --repo openp2p-ios --visibility public -
 - **必须付费开发者账号**：Network Extension 权限无法用免费账号签名，这不是代码能绕过的事。
 - **未签名 ipa 不能直接装**：需要重签；签名后 entitlements 必须包含
   `packet-tunnel-provider` 与 App Group。
-- **IPv6 是客户端侧寻址**：openp2p 的 `SDWANInfo` 只有 IPv4 字段，所以隧道内的 IPv6 是我们自己
-  分配的 ULA `/64`（网关 CIDR 推导 + 虚拟 IPv4 映射），**节点之间仍然用 IPv4 通信**。
-  要做端到端 IPv6 需要上游在 SDWAN 协议里加 v6 地址与路由，那属于核心改动，不在本仓库范围。
-  好处是 iOS 侧已经具备 v6 地址与路由骨架：上游一旦支持，只需把 ULA 换成服务端下发的 v6 地址。
+- **IPv6 需要开启转换**：openp2p 的 `SDWANInfo` 只有 IPv4 字段，隧道内的 IPv6 是我们自己分配的 ULA
+  `/64`（网关 CIDR 推导 + 虚拟 IPv4 映射）。只有打开「IPv6 → IPv4 转换」后，App 用 ULA 地址才真能
+  访问对端；关掉时 v6 报文在隧道里被丢弃（不会泄漏到物理网卡）。转换是**无状态**的：接口标识就是
+  对端虚拟 IPv4，因此不需要会话表。已知不支持：ICMPv6（v6 下 ping 不通）、分片报文、非 TCP/UDP。
 - **扩展内存有限**：iOS 给 Network Extension 约 50MB 预算，大流量长连接建议按需开启隧道。
 - **Token 存储**：Keychain（`kSecClassGenericPassword`，本机专用）。开启「Face ID 保护」后
   条目带 `.biometryCurrentSet` ACL，换脸/换指纹即失效；隧道扩展不从钥匙串读取，而是从

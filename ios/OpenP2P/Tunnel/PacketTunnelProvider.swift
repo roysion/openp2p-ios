@@ -31,6 +31,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var currentRoutes: [String] = []
     private var currentMTU = 1420
     private var currentIPv6: String?
+    private var currentIPv6Prefix: String?
+    private var currentIPv4: String?
     private var networkSettingsApplied = false
 
     // MARK: - Tunnel lifecycle
@@ -77,6 +79,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             if let error {
                 Log.tunnel.error("initial tunnel settings failed: \(error.localizedDescription, privacy: .public)")
             }
+            self.applyIPv6TranslationIfNeeded()
             self.startPumps()
             self.startLoops()
             completionHandler(nil)
@@ -126,7 +129,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                             serverHost: raw["serverHost"] as? String ?? Profile.defaultServerHost,
                             serverPort: raw["serverPort"] as? Int ?? Profile.defaultServerPort,
                             shareBandwidth: raw["shareBandwidth"] as? Int ?? 10,
-                            logLevel: raw["logLevel"] as? Int ?? 1)
+                            logLevel: raw["logLevel"] as? Int ?? 1,
+                            ipv6Translation: raw["ipv6Translation"] as? Bool)
     }
 
     /// Apply an SDWAN push to the tunnel interface. Runs on `settingsQueue`.
@@ -159,6 +163,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         self.currentRoutes = result.includedRoutes
                         self.currentMTU = result.config.mtu ?? self.currentMTU
                         self.currentIPv6 = result.virtualIPv6
+                        self.currentIPv6Prefix = result.virtualIPv6Prefix
+                        self.currentIPv4 = result.virtualIPv4
                         self.networkSettingsApplied = true
                         Log.tunnel.info("tunnel up virtualIP=\(result.virtualIPv4, privacy: .public) routes=\(result.includedRoutes.joined(separator: ","), privacy: .public)")
                     }
@@ -236,6 +242,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    /// Turns NAT46 on when the profile asked for it. Safe to call repeatedly.
+    private func applyIPv6TranslationIfNeeded() {
+        guard let tunnelConfig, tunnelConfig.ipv6Translation == true else { return }
+        guard let prefix = currentIPv6Prefix, let local = currentIPv4 else {
+            Log.tunnel.info("nat46 requested but the tunnel has no ULA/virtual IP yet")
+            return
+        }
+        do {
+            try bridge.setIPv6Translation(enabled: true, prefix: prefix, localIPv4: local)
+            Log.tunnel.info("nat46 enabled \(prefix, privacy: .public) local=\(local, privacy: .public)")
+        } catch {
+            Log.tunnel.error("nat46 enable failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
     private func publishStatus() {
         guard let tunnelConfig else { return }
         var snapshot = bridge.status()
@@ -295,6 +316,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         case "setNodeName":
             do {
                 try bridge.setNodeName(payload["name"] ?? "")
+                return errorlessReply(["ok": "1"])
+            } catch {
+                return errorReply(error.localizedDescription)
+            }
+        case "setIPv6Translate":
+            let enabled = (payload["enabled"] ?? "0") == "1"
+            guard let prefix = currentIPv6Prefix, let local = currentIPv4 else {
+                return errorReply("隧道尚未拿到 ULA / 虚拟 IP")
+            }
+            do {
+                try bridge.setIPv6Translation(enabled: enabled, prefix: prefix, localIPv4: local)
                 return errorlessReply(["ok": "1"])
             } catch {
                 return errorReply(error.localizedDescription)

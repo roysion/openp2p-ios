@@ -117,6 +117,15 @@ final class GoBridge {
         }
     }
 
+    /// Enables/disables the client-side ULA -> IPv4 translation inside the core.
+    func setIPv6Translation(enabled: Bool, prefix: String, localIPv4: String) throws {
+        guard callVoid("setIPv6Translate",
+                       ["enabled": enabled, "prefix": prefix, "localIPv4": localIPv4]) else {
+            throw NSError(domain: "openp2p", code: 16,
+                          userInfo: [NSLocalizedDescriptionKey: lastError ?? "ipv6 translation failed"])
+        }
+    }
+
     func version() -> String {
         (call("version") as? String) ?? ""
     }

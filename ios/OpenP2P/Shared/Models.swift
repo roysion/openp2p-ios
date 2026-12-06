@@ -16,6 +16,10 @@ struct Profile: Codable, Identifiable, Hashable {
     var serverPort: Int
     var shareBandwidth: Int
     var logLevel: Int
+    /// Client-side IPv6 -> IPv4 translation (see docs/ARCHITECTURE.md). Off by
+    /// default: openp2p peer traffic is IPv4, and this only makes the ULA
+    /// addresses usable.
+    var ipv6Translation: Bool = false
 
     static let defaultServerHost = "api.openp2p.cn"
     static let defaultServerPort = 27183
@@ -40,7 +44,7 @@ struct Profile: Codable, Identifiable, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, nodeName, hasToken, serverHost, serverPort, shareBandwidth, logLevel
+        case id, name, nodeName, hasToken, serverHost, serverPort, shareBandwidth, logLevel, ipv6Translation
     }
 
     init(from decoder: Decoder) throws {
@@ -53,6 +57,7 @@ struct Profile: Codable, Identifiable, Hashable {
         serverPort = (try? c.decode(Int.self, forKey: .serverPort)) ?? Profile.defaultServerPort
         shareBandwidth = (try? c.decode(Int.self, forKey: .shareBandwidth)) ?? 10
         logLevel = (try? c.decode(Int.self, forKey: .logLevel)) ?? 1
+        ipv6Translation = (try? c.decode(Bool.self, forKey: .ipv6Translation)) ?? false
         token = ""
     }
 
@@ -66,6 +71,7 @@ struct Profile: Codable, Identifiable, Hashable {
         try c.encode(serverPort, forKey: .serverPort)
         try c.encode(shareBandwidth, forKey: .shareBandwidth)
         try c.encode(logLevel, forKey: .logLevel)
+        try c.encode(ipv6Translation, forKey: .ipv6Translation)
     }
 
     /// Configured means "a token exists in the Keychain for this profile".
@@ -416,6 +422,8 @@ struct TunnelConfig: Codable, Hashable {
     var serverPort: Int
     var shareBandwidth: Int
     var logLevel: Int
+    /// Client-side NAT46: turn the ULA addresses into usable IPv4 peers.
+    var ipv6Translation: Bool?
     /// Keep the tunnel interface up even when no SDWAN membership exists, so
     /// loopback port forwards keep working. Interface routes stay empty.
     var portForwardOnlyFallback: Bool = true

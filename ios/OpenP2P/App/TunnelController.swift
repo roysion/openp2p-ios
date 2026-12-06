@@ -87,6 +87,15 @@ final class TunnelController: NSObject, ObservableObject {
         }
     }
 
+    /// Re-applies the saved on-demand rules without touching the tunnel state.
+    func applyOnDemandRules() async {
+        guard let manager else { return }
+        let config = OnDemandConfig.load()
+        manager.onDemandRules = config.rules()
+        manager.isOnDemandEnabled = config.isEnabled
+        try? await manager.saveToPreferences()
+    }
+
     func disconnect() async {
         manager?.connection.stopVPNTunnel()
         try? await Task.sleep(nanoseconds: 300_000_000)
@@ -112,8 +121,11 @@ final class TunnelController: NSObject, ObservableObject {
         manager.protocolConfiguration = proto
         manager.localizedDescription = "OpenP2P · \(profile.name)"
         manager.isEnabled = true
-        manager.onDemandRules = []
-        manager.isOnDemandEnabled = false
+
+        // On-demand rules are app-side only: the extension never sees them.
+        let onDemand = OnDemandConfig.load()
+        manager.onDemandRules = onDemand.rules()
+        manager.isOnDemandEnabled = onDemand.isEnabled
 
         try await manager.saveToPreferences()
         try await manager.loadFromPreferences()
@@ -129,7 +141,8 @@ final class TunnelController: NSObject, ObservableObject {
             serverHost: profile.serverHost,
             serverPort: profile.serverPort,
             shareBandwidth: profile.shareBandwidth,
-            logLevel: profile.logLevel)
+            logLevel: profile.logLevel,
+            ipv6Translation: profile.ipv6Translation)
         let data = try JSONEncoder().encode(config)
         guard let text = String(data: data, encoding: .utf8) else {
             throw NSError(domain: "openp2p", code: 1,

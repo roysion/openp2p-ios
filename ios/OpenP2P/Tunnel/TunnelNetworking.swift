@@ -38,6 +38,7 @@ enum TunnelNetworking {
         var config: SDWANConfig
         var virtualIPv4: String
         var virtualIPv6: String?
+        var virtualIPv6Prefix: String?
         var includedRoutes: [String]
         var excludedRoutes: [String]
     }
@@ -136,6 +137,7 @@ enum TunnelNetworking {
 
         return Result(settings: settings, config: cfg, virtualIPv4: me.ip,
                       virtualIPv6: ula?.address,
+                      virtualIPv6Prefix: ula?.prefix,
                       includedRoutes: included, excludedRoutes: excluded)
     }
 

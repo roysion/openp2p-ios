@@ -11,6 +11,9 @@ struct SettingsView: View {
     @State private var newProfileName = ""
     @State private var biometricsToggle = false
     @State private var biometricBusy = false
+    @State private var ipv6Translation = false
+    @State private var onDemandMode: OnDemandConfig.Mode = .off
+    @State private var ssidDraft = ""
 
     var body: some View {
         NavigationStack {
@@ -21,6 +24,8 @@ struct SettingsView: View {
                         profileSection
                         deviceSection
                         securitySection
+                        networkSection
+                        onDemandSection
                         interfaceSection
                         aboutSection
                     }
@@ -49,6 +54,9 @@ struct SettingsView: View {
                 biometricsToggle = model.biometricsRequired
             }
             .onChange(of: model.activeProfile) { _ in syncDrafts() }
+            .onChange(of: model.onDemand) { config in
+                if onDemandMode != config.mode { onDemandMode = config.mode }
+            }
         }
     }
 
@@ -261,6 +269,128 @@ struct SettingsView: View {
         .glassCard(padding: 16)
     }
 
+    // MARK: - Network behaviour
+
+    private var networkSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionHeader(title: L10n.s("隧道行为", "Tunnel behaviour"), trailing: nil)
+
+            Toggle(isOn: $ipv6Translation) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "globe")
+                            .font(.system(size: 13))
+                        Text(L10n.s("IPv6 → IPv4 转换（实验）", "IPv6 → IPv4 translation (experimental)"))
+                            .font(.system(size: 14, weight: .medium))
+                    }
+                    Text(L10n.s("开启后可以用隧道内 ULA 地址访问对端；关掉时 v6 报文直接丢弃。",
+                                "When on, the tunnel's ULA addresses reach peers; when off, IPv6 packets are dropped."))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.4))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(Theme.accentSoft)
+            .onChange(of: ipv6Translation) { newValue in
+                guard newValue != (model.activeProfile?.ipv6Translation ?? false) else { return }
+                Task { await model.setIPv6Translation(newValue) }
+            }
+
+            Text(L10n.s("状态：\(ipv6StateText)", "State: \(ipv6StateText)"))
+                .font(.system(size: 10))
+                .foregroundStyle(.white.opacity(0.35))
+        }
+        .glassCard(padding: 16)
+    }
+
+    private var ipv6StateText: String {
+        guard let profile = model.activeProfile else { return "—" }
+        if !profile.ipv6Translation { return L10n.s("未启用", "disabled") }
+        if let v6 = model.snapshot.virtualIPv6, !v6.isEmpty {
+            return L10n.s("已启用，本机 \(v6)", "on, \(v6)")
+        }
+        return L10n.s("已启用，等待隧道下发地址", "on, waiting for the tunnel address")
+    }
+
+    // MARK: - On-demand
+
+    private var onDemandSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionHeader(title: L10n.s("自动连接", "On-demand"), trailing: nil)
+
+            Picker("", selection: $onDemandMode) {
+                ForEach(OnDemandConfig.Mode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.menu)
+            .tint(Theme.accent)
+            .onChange(of: onDemandMode) { newValue in
+                var config = model.onDemand
+                config.mode = newValue
+                Task { await model.updateOnDemand(config) }
+            }
+
+            Text(onDemandMode.detail)
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.4))
+                .fixedSize(horizontal: false, vertical: true)
+
+            if onDemandMode == .wifiList {
+                HStack(spacing: 8) {
+                    TextField("", text: $ssidDraft,
+                              prompt: Text(L10n.s("Wi-Fi 名称", "Wi-Fi SSID"))
+                                .foregroundColor(.white.opacity(0.25)))
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .font(.system(size: 13, design: .monospaced))
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.06)))
+                    Button {
+                        addSSID()
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 13, weight: .semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(Capsule().fill(Theme.accent.opacity(0.16)))
+                            .foregroundStyle(Theme.accent)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(ssidDraft.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+
+                if model.onDemand.ssids.isEmpty {
+                    Text(L10n.s("还没有 Wi-Fi；留空时会退化成任意 Wi-Fi 自动连接。",
+                                "No SSIDs yet; an empty list falls back to any Wi-Fi."))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.35))
+                } else {
+                    FlowChips(items: model.onDemand.ssids) { ssid in
+                        removeSSID(ssid)
+                    }
+                }
+            }
+        }
+        .glassCard(padding: 16)
+    }
+
+    private func addSSID() {
+        let value = ssidDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return }
+        var config = model.onDemand
+        if !config.ssids.contains(value) { config.ssids.append(value) }
+        config.mode = .wifiList
+        ssidDraft = ""
+        Task { await model.updateOnDemand(config) }
+    }
+
+    private func removeSSID(_ ssid: String) {
+        var config = model.onDemand
+        config.ssids.removeAll { $0 == ssid }
+        Task { await model.updateOnDemand(config) }
+    }
+
     // MARK: - Interface
 
     private var interfaceSection: some View {
@@ -343,6 +473,8 @@ struct SettingsView: View {
         nodeNameDraft = profile.nodeName
         shareBandwidth = Double(profile.shareBandwidth)
         biometricsToggle = model.biometricsRequired
+        ipv6Translation = profile.ipv6Translation
+        onDemandMode = model.onDemand.mode
     }
 }
 

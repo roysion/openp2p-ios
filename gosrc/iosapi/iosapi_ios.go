@@ -127,6 +127,13 @@ func Call(request string) (out string) {
 	case "log":
 		return okString(core.IOSLogTail(argInt(env, "maxBytes", 96*1024)))
 
+	case "setIPv6Translate":
+		enabled := argBool(env, "enabled", false)
+		if err := core.IOSSetIPv6Translate(enabled, argString(env, "prefix"), argString(env, "localIPv4")); err != nil {
+			return encode(reply{OK: false, Error: err.Error()})
+		}
+		return okNil()
+
 	case "sdwanConfig":
 		timeout := argInt(env, "timeoutMs", 3000)
 		buf := make([]byte, 32*1024)

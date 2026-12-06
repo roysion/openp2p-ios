@@ -198,6 +198,34 @@ openp2p 的 `SDWANInfo.Nodes[].IP` 是 IPv4，协议里没有 v6 地址字段。
 2. **端到端 v6（未实现，属上游范围）**：需要 SDWAN 协议下发 v6 地址/路由，并且核心的
    `IPTree` 要支持 v6（现在是 `uint32`）。到时只需把 ULA 换成服务端地址，Swift 侧不用改。
 
+## 4.6 IPv6 ↔ IPv4 转换（NAT46，默认关闭）
+
+`gosrc/core/ios_nat46.go` 是一个**无状态**翻译器，只在 iOS 数据面启用：
+
+| 方向 | 触发条件 | 动作 |
+| --- | --- | --- |
+| v6 → v4 | 报文目的地址落在隧道 ULA `/64` 内 | 目的 IPv4 直接取自接口标识（`fdxx:…:a02:305` → `10.2.3.5`），源地址换成自己的虚拟 IPv4，TTL=hop limit，DF 置位 |
+| v4 → v6 | 报文目的地址 == 自己的虚拟 IPv4 | 源地址拼成 `ULA(对端 IPv4)`，目的地址拼成自己的 ULA，hop limit=TTL |
+
+TCP/UDP 校验和用 RFC 1624 的增量更新（`HC' = ~(~HC + ~S + N)`，S/N 分别是旧/新伪首部
+的 16 位反码和），不做整包重算——`ios_nat46_test.go` 里用「从头计算」的校验和逐位对比，
+两个方向都验证过；另有 v6→v4→v6 的往返字节一致测试。
+
+**为什么不需要会话表**：ULAh 的接口标识就是虚拟 IPv4，映射是纯函数；进程重启不会留下失效映射。
+
+**刻意不支持**（直接丢包，避免半吊子实现）：ICMPv6、IPv4 分片（无状态无法重组）、非 TCP/UDP。
+
+**开关链路**：设置页 → `Profile.ipv6Translation` → `TunnelConfig.ipv6Translation` →
+扩展 `startTunnel` 里 `IosapiCall({"op":"setIPv6Translate"})` → `SetNAT46(prefix, localV4, true)`。
+运行中切换走 `handleAppMessage` 的同名命令，不需要重连。
+
+## 4.7 自动连接（on-demand）
+
+纯 App 侧功能：`App/OnDemandConfig.swift` 生成 `NEOnDemandRule`，由
+`TunnelController.installManager` 写入 `NETunnelProviderManager`。
+四种模式：关闭 / 任意 Wi-Fi 自动连 / 指定 SSID 名单 / 蜂窝下自动断开（`Disconnect(cellular)` +
+`Connect(any)`，按顺序求值）。SSID 名单为空时退化为「任意 Wi-Fi」，不会变成「永不连接」。
+
 ## 5. 内存与性能
 
 - 扩展内存预算约 50MB。`ReadPacket` 每次返回一个包的副本，峰值取决于流量；
