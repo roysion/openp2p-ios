@@ -447,7 +447,7 @@ final class AppModel: ObservableObject {
             unit += 1
         }
         let digits = value < 10 ? 1 : 0
-        return String(format: "%.\(digits)f %@", value, units[unit])
+        return String(format: "%.\(digits)f", value) + " " + units[unit]
     }
 
     /// Human-readable totals, e.g. "128 MB".
@@ -459,6 +459,7 @@ final class AppModel: ObservableObject {
             value /= 1024
             unit += 1
         }
-        return String(format: value < 10 ? "%.1f %@" : "%.0f %@", value, units[unit])
+        let format = value < 10 ? "%.1f" : "%.0f"
+        return String(format: format, value) + " " + units[unit]
     }
 }

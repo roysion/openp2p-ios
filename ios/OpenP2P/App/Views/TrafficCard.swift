@@ -8,7 +8,7 @@ struct Sparkline: View {
     var showGrid: Bool = true
 
     private var maxValue: Double {
-        max(1, (up + down).max() ?? 1)
+        max(1.0, (up + down).max() ?? 1.0)
     }
 
     var body: some View {

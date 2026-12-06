@@ -24,6 +24,7 @@ final class ProfileStore {
     }
 
     func load() {
+        migrateLegacyTokensOnDisk()
         let file = AppGroup.read(File.self, from: url) ?? File()
         if file.profiles.isEmpty {
             let boot = ProfileStore.bootstrapProfile()
@@ -32,35 +33,38 @@ final class ProfileStore {
             save()
             return
         }
-        profiles = migrateLegacyTokens(file.profiles)
+        profiles = file.profiles.map { profile in
+            var copy = profile
+            copy.hasToken = TokenVault.hasToken(for: profile.id)
+            return copy
+        }
         activeID = file.active ?? file.profiles.first?.id
         save()
     }
 
-    /// Earlier builds stored the token in `profiles.json`. Move any such token
-    /// into the Keychain and strip it from the file.
-    private func migrateLegacyTokens(_ legacy: [Profile]) -> [Profile] {
-        var migrated: [Profile] = []
-        var changed = false
-        for var profile in legacy {
-            if !profile.token.isEmpty {
-                if (try? TokenVault.save(profile.token,
-                                         for: profile.id,
-                                         requireBiometrics: false)) != nil {
-                    profile.hasToken = true
-                    changed = true
-                }
-                profile.token = ""
+    /// Earlier builds stored the token inside `profiles.json` (which `Profile`
+    /// no longer decodes). Read the raw JSON once, move any secret into the
+    /// Keychain keyed by profile id, and let `save()` rewrite the file without it.
+    private func migrateLegacyTokensOnDisk() {
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawProfiles = root["profiles"] as? [[String: Any]] else { return }
+
+        var migrated = 0
+        for raw in rawProfiles {
+            guard let token = raw["token"] as? String,
+                  !token.isEmpty,
+                  let idString = raw["id"] as? String,
+                  let profileID = UUID(uuidString: idString) else { continue }
+            // Never overwrite a token the user already re-entered.
+            if TokenVault.hasToken(for: profileID) { continue }
+            if (try? TokenVault.save(token, for: profileID, requireBiometrics: false)) != nil {
+                migrated += 1
             }
-            if !profile.hasToken {
-                profile.hasToken = TokenVault.hasToken(for: profile.id)
-            }
-            migrated.append(profile)
         }
-        if changed {
-            Log.app.info("migrated \(legacy.count, privacy: .public) legacy token(s) into the keychain")
+        if migrated > 0 {
+            Log.app.info("migrated \(migrated, privacy: .public) legacy token(s) into the keychain")
         }
-        return migrated
     }
 
     func save() {
