@@ -86,19 +86,29 @@ Swift 校验，接口越少越不容易漂移。`ios/OpenP2P/Tunnel/GoBridge.swi
 
 ## 4. 构建
 
-### 4.1 用 GitHub Actions（无需 Mac）
+### 4.1 用 GitHub Actions（无需 Mac，已实测出包）
 
-推送到 `main` 或手动 `workflow_dispatch` 即可。`macos-14` runner 自带 Xcode 15，流程：
+推送到 `main` 或手动 `workflow_dispatch` 即可。**当前 CI 已验证通过**：run
+[47624445981](https://github.com/roysion/openp2p-ios/actions/runs/47624445981) 产出
+`OpenP2P-unsigned.ipa`（4.14 MB），内含 `Payload/OpenP2P.app` 与
+`PlugIns/OpenP2PTunnel.appex`（8.52 MB，静态链入 Go 核心：`go1.20.14`、`openp2p/core`、`iosapi`）。
+
+`runs-on: macos-15`（Xcode 16.4），流程：
 
 1. 安装 Go 1.20.14 + gomobile（固定版本）+ xcodegen
 2. `gomobile bind -target=ios` 生成 `OpenP2PGo.xcframework`
 3. `xcodegen generate` → `xcodebuild`（模拟器 + 真机未签名归档）
 4. 产物：`OpenP2P-unsigned.ipa`、`OpenP2P.xcarchive`、`OpenP2PGo.xcframework`
 
-> **注意**：GitHub 的 macOS runner 需要账号具备相应权限（账单里要能计费；全新账号/未添加支付方式的账号
-> 会表现为「macOS 任务刚创建就被取消、runner 为空」）。若遇到这种情况，去
-> `Settings → Billing and plans` 添加支付方式或提高 spending limit 后重跑；
-> Ubuntu runner（Go 自检）不受影响，会正常通过。
+> **踩过的坑（都已修）**：
+> - `macos-14` 镜像已退役 —— 任务会「一秒被取消、`runner_name` 为空」，换 `macos-15` 才能拿到机器。
+> - 通过 Git Data API 推送时若把所有 blob 都写成 `100644`，shell 脚本会丢掉可执行位，
+>   CI 报 `./scripts/build-go.sh: Permission denied`。
+> - `gomobile init` 会去装 `gobind@latest`，而 2026 年的 gobind 要求 Go ≥1.26；本项目锁 Go 1.20，
+>   所以脚本跳过 `gomobile init`，改用固定 commit 预装 gobind。
+> - gobind 需要被绑定的 module 里有 `golang.org/x/mobile`，否则报
+>   `unable to import bind: no Go package in golang.org/x/mobile/bind`。
+> - `Text.foregroundStyle` 返回 `Text` 是 iOS 17 才有的（`prompt:` 参数用不了），要用 `foregroundColor`。
 
 未签名 ipa 需要用你自己的证书重签后才能装（AltStore / Sideloadly / Apple Configurator）。
 

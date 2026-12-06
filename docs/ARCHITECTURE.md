@@ -86,7 +86,6 @@ SDWAN 配置变化时把 JSON 推给宿主（Android VpnService / iOS packet tun
 `getOsName()` 在 iOS 下直接返回 `"iOS"`：`sw_vers` 不存在，且 `exec` 在扩展里不可用。
 
 ### 3.7 `core/bandwidth.go` + `core/overlay.go`（新增计数器）
-
 速率显示必须来自真实字节数，不能让 UI 估算：
 
 | 计数器 | 打点位置 | 语义 |
@@ -110,6 +109,25 @@ func WritePacket(data []byte) bool
 ```
 
 `Call` 内部有 `recover()`，核心 panic 会被转换成一条错误回复，不会静默杀死扩展。
+**gobind 生成的是什么（已实测确认）**：包级导出函数生成的是**顶层 C 函数**，不是 ObjC 类方法：
+
+```objc
+FOUNDATION_EXPORT NSString* _Nonnull IosapiCall(NSString* _Nullable request);
+FOUNDATION_EXPORT NSData*   _Nullable IosapiReadPacket(long timeoutMs);
+FOUNDATION_EXPORT BOOL      IosapiWritePacket(NSData* _Nullable data);
+```
+
+所以 Swift 侧写 `IosapiCall(...)` / `IosapiReadPacket(...)` / `IosapiWritePacket(...)`。
+（最初按 `Iosapi.call(...)` 写，编译不过；本地执行
+`gobind -lang=go,objc -outdir out ./iosapi` 生成头文件后纠正。）
+
+绑定前提与坑：
+
+- 被绑定的 module（`gosrc/go.mod`）必须有 `golang.org/x/mobile`，否则 gobind 报
+  `unable to import bind: no Go package in golang.org/x/mobile/bind`。
+- **不要跑 `gomobile init`**：它会 `go install gobind@latest`，而当前 latest 要求 Go ≥1.26；
+  本项目锁 Go 1.20，脚本改为预装固定 commit 的 gomobile/gobind 并跳过 init。
+- `gomobile bind` 只需要 `gobind` 在 PATH 上，不需要 init 的任何产物。
 
 ## 4. Swift 侧
 
