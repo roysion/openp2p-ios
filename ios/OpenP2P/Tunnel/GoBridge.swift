@@ -5,9 +5,12 @@ import OpenP2PGo
 ///
 /// The framework exposes exactly three functions (see `gosrc/iosapi`):
 ///
-///     Iosapi.call(_ request: String) -> String
-///     Iosapi.readPacket(_ timeoutMs: Int) -> Data
-///     Iosapi.writePacket(_ data: Data) -> Bool
+///     IosapiCall(_ request: String) -> String
+///     IosapiReadPacket(_ timeoutMs: Int) -> Data?
+///     IosapiWritePacket(_ data: Data) -> Bool
+///
+/// (gobind emits plain C functions for package-level Go functions, not ObjC
+/// class methods -- verified against the generated Iosapi.objc.h.)
 ///
 /// If a future gomobile release renames a selector, this file is the only
 /// place that needs to change.
@@ -133,13 +136,14 @@ final class GoBridge {
     /// One IP packet the core wants written into the tunnel. Blocks up to the
     /// timeout; nil on timeout so the pump can check for shutdown.
     func readPacket(timeoutMs: Int) -> Data? {
-        let data = Iosapi.readPacket(timeoutMs)
-        return data.isEmpty ? nil : data
+        let data = IosapiReadPacket(timeoutMs)
+        guard let data, !data.isEmpty else { return nil }
+        return data
     }
 
     /// Hand one packet read from the tunnel to the core.
     func writePacket(_ data: Data) -> Bool {
-        Iosapi.writePacket(data)
+        IosapiWritePacket(data)
     }
 
     func runOnPacketQueue(_ block: @escaping () -> Void) {
@@ -159,7 +163,7 @@ final class GoBridge {
             lastError = "request encode failed"
             return nil
         }
-        let raw = Iosapi.call(String(decoding: data, as: UTF8.self))
+        let raw = IosapiCall(String(decoding: data, as: UTF8.self))
         guard let replyData = raw.data(using: .utf8),
               let reply = try? JSONSerialization.jsonObject(with: replyData) as? [String: Any] else {
             lastError = "bad reply: \(raw)"
