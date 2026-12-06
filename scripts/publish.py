@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Publish this repository through the GitHub REST API.
+
+Why not `git push`: on networks where `github.com:443` is unreachable but
+`api.github.com` works, a normal push cannot connect. The Git Data API lets us
+create blobs, a tree, a commit and a ref over HTTPS to api.github.com only.
+
+Usage:
+    python scripts/publish.py --token <PAT> [--repo openp2p-ios]
+        [--visibility public|private] [--owner <user-or-org>]
+        [--message "commit message"] [--trigger] [--watch]
+
+Requires nothing beyond the Python standard library and a `git` binary (used to
+list tracked files; no network access to github.com).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+
+API = "https://api.github.com"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+# ---------------------------------------------------------------- HTTP helpers
+
+
+def request(method: str, path: str, token: str, payload=None, *, raw=False,
+            accept="application/vnd.github+json"):
+    url = path if path.startswith("http") else API + path
+    data = None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": accept,
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "openp2p-ios-publisher",
+    }
+    if payload is not None:
+        data = json.dumps(payload).encode()
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            body = resp.read()
+            if raw:
+                return body
+            if not body:
+                return None
+            return json.loads(body)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")[:600]
+        raise RuntimeError(f"{method} {url} -> {exc.code}: {detail}") from exc
+
+
+def request_optional(method: str, path: str, token: str):
+    """Return None instead of raising on 404."""
+    try:
+        return request(method, path, token)
+    except RuntimeError as exc:
+        if " -> 404:" in str(exc):
+            return None
+        raise
+
+
+# ---------------------------------------------------------------- repo helpers
+
+
+def whoami(token: str) -> dict:
+    user = request("GET", "/user", token)
+    scopes = ""
+    return {"login": user["login"], "name": user.get("name") or user["login"]}
+
+
+def ensure_repo(token: str, owner: str, repo: str, visibility: str, description: str) -> dict:
+    existing = request_optional("GET", f"/repos/{owner}/{repo}", token)
+    if existing:
+        print(f"repo exists: {existing['full_name']} ({'private' if existing['private'] else 'public'})")
+        return existing
+
+    payload = {
+        "name": repo,
+        "description": description,
+        "private": visibility == "private",
+        "has_issues": True,
+        "has_wiki": False,
+        "auto_init": False,
+    }
+    me = whoami(token)
+    if owner == me["login"]:
+        created = request("POST", "/user/repos", token, payload)
+    else:
+        created = request("POST", f"/orgs/{owner}/repos", token, payload)
+    print(f"created repo: {created['full_name']} ({visibility})")
+    return created
+
+
+# ---------------------------------------------------------------- git plumbing
+
+
+def tracked_files() -> list[Path]:
+    try:
+        out = subprocess.run(["git", "ls-files", "-z"], cwd=REPO_ROOT,
+                             capture_output=True, check=True).stdout
+        names = [n for n in out.split(b"\0") if n]
+        if names:
+            return [REPO_ROOT / n.decode() for n in names]
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        pass
+    # Fallback: walk the tree, skipping the directories we never publish.
+    skip = {".git", "build", "DerivedData", "Frameworks", ".tools", "__pycache__"}
+    files = []
+    for path in REPO_ROOT.rglob("*"):
+        if not path.is_file():
+            continue
+        if any(part in skip for part in path.parts):
+            continue
+        files.append(path)
+    return files
+
+
+def make_blob(token: str, owner: str, repo: str, path: Path) -> dict:
+    content = path.read_bytes()
+    payload = {
+        "content": base64.b64encode(content).decode(),
+        "encoding": "base64",
+    }
+    sha = request("POST", f"/repos/{owner}/{repo}/git/blobs", token, payload)["sha"]
+    relative = path.relative_to(REPO_ROOT).as_posix()
+    return {"path": relative, "mode": "100644", "type": "blob", "sha": sha}
+
+
+def remote_head(token: str, owner: str, repo: str, branch: str) -> str | None:
+    ref = request_optional("GET", f"/repos/{owner}/{repo}/git/ref/heads/{branch}", token)
+    return ref["object"]["sha"] if ref else None
+
+
+def push_tree(token: str, owner: str, repo: str, branch: str, message: str) -> str:
+    files = tracked_files()
+    if not files:
+        raise SystemExit("no files to publish")
+
+    print(f"uploading {len(files)} blobs …")
+    entries = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(make_blob, token, owner, repo, f) for f in files]
+        for index, future in enumerate(concurrent.futures.as_completed(futures), 1):
+            entries.append(future.result())
+            if index % 20 == 0 or index == len(files):
+                print(f"  {index}/{len(files)}")
+
+    entries.sort(key=lambda e: e["path"])
+    tree = request("POST", f"/repos/{owner}/{repo}/git/trees", token, {"tree": entries})
+    parent = remote_head(token, owner, repo, branch)
+
+    if parent:
+        parent_commit = request("GET", f"/repos/{owner}/{repo}/git/commits/{parent}", token)
+        if parent_commit["tree"]["sha"] == tree["sha"]:
+            print(f"nothing to publish: remote {branch} already matches the working copy")
+            return parent
+
+    commit_payload = {
+        "message": message,
+        "tree": tree["sha"],
+        "parents": [parent] if parent else [],
+    }
+    commit = request("POST", f"/repos/{owner}/{repo}/git/commits", token, commit_payload)
+
+    if parent:
+        request("PATCH", f"/repos/{owner}/{repo}/git/refs/heads/{branch}", token,
+                {"sha": commit["sha"], "force": False})
+    else:
+        request("POST", f"/repos/{owner}/{repo}/git/refs", token,
+                {"ref": f"refs/heads/{branch}", "sha": commit["sha"]})
+
+    print(f"pushed {len(entries)} files as {commit['sha'][:8]} to {branch}")
+    return commit["sha"]
+
+
+# ---------------------------------------------------------------- CI helpers
+
+
+def trigger_workflow(token: str, owner: str, repo: str, workflow: str, branch: str) -> None:
+    request("POST", f"/repos/{owner}/{repo}/actions/workflows/{workflow}/dispatches",
+            token, {"ref": branch})
+    print(f"triggered workflow {workflow} on {branch}")
+
+
+def latest_run(token: str, owner: str, repo: str, workflow: str, after: float) -> dict | None:
+    runs = request("GET", f"/repos/{owner}/{repo}/actions/workflows/{workflow}/runs?per_page=5",
+                   token)
+    for run in runs.get("workflow_runs", []):
+        created = time.mktime(time.strptime(run["created_at"], "%Y-%m-%dT%H:%M:%SZ"))
+        if created >= after - 5:
+            return run
+    return None
+
+
+def watch_run(token: str, owner: str, repo: str, run_id: int, timeout_s: int = 3600) -> dict:
+    print(f"watching run {run_id} …")
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        run = request("GET", f"/repos/{owner}/{repo}/actions/runs/{run_id}", token)
+        status, conclusion = run["status"], run["conclusion"]
+        print(f"  status={status} conclusion={conclusion}")
+        if status == "completed":
+            return run
+        time.sleep(20)
+    raise SystemExit("timed out waiting for the run")
+
+
+def dump_failure_logs(token: str, owner: str, repo: str, run_id: int, limit: int = 120) -> None:
+    data = request("GET", f"/repos/{owner}/{repo}/actions/runs/{run_id}/logs", token, raw=True)
+    archive = zipfile.ZipFile(io.BytesIO(data))
+    for name in archive.namelist():
+        if not name.endswith(".txt"):
+            continue
+        text = archive.read(name).decode(errors="replace")
+        problems = [line for line in text.splitlines()
+                    if "error:" in line or "FAILED" in line or "Error:" in line
+                    or "error " in line.lower() and "xcodebuild" in text]
+        if problems:
+            print(f"\n--- {name} ---")
+            for line in problems[:limit]:
+                print(line)
+
+
+# ---------------------------------------------------------------- entry point
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--token", default=os.environ.get("GITHUB_TOKEN", ""))
+    parser.add_argument("--repo", default="openp2p-ios")
+    parser.add_argument("--owner", default="")
+    parser.add_argument("--visibility", default="public", choices=["public", "private"])
+    parser.add_argument("--branch", default="main")
+    parser.add_argument("--message", default="feat(ios): OpenP2P iOS client")
+    parser.add_argument("--description",
+                        default="OpenP2P iOS client: Network Extension data path, split-tunnel SDWAN, "
+                                "port forwards, Keychain + biometrics, live throughput")
+    parser.add_argument("--trigger", action="store_true", help="dispatch the ios workflow after pushing")
+    parser.add_argument("--watch", action="store_true", help="wait for the run and dump failures")
+    args = parser.parse_args()
+
+    if not args.token:
+        print("error: pass --token or set GITHUB_TOKEN", file=sys.stderr)
+        return 2
+
+    me = whoami(args.token)
+    owner = args.owner or me["login"]
+    print(f"authenticated as {me['login']}")
+
+    repo_info = ensure_repo(args.token, owner, args.repo, args.visibility, args.description)
+    full = repo_info["full_name"]
+    owner, repo = full.split("/")
+
+    push_tree(args.token, owner, repo, args.branch, args.message)
+
+    if args.trigger or args.watch:
+        started = time.time()
+        trigger_workflow(args.token, owner, repo, "ios.yml", args.branch)
+        if args.watch:
+            run = None
+            for _ in range(30):
+                run = latest_run(args.token, owner, repo, "ios.yml", started)
+                if run:
+                    break
+                time.sleep(5)
+            if not run:
+                print("could not find the dispatched run yet; check the Actions tab")
+                return 0
+            finished = watch_run(args.token, owner, repo, run["id"])
+            print(f"\nresult: {finished['conclusion']}  {finished['html_url']}")
+            if finished["conclusion"] != "success":
+                dump_failure_logs(args.token, owner, repo, run["id"])
+                return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

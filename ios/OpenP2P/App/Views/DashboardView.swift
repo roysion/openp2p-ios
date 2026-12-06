@@ -17,6 +17,7 @@ struct DashboardView: View {
                 ScrollView {
                     VStack(spacing: 16) {
                         hero
+                        TrafficCard()
                         stats
                         if !snapshot.peers.isEmpty {
                             members
@@ -92,6 +93,20 @@ struct DashboardView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.4))
                 Spacer()
+            }
+
+            if let v6 = snapshot.virtualIPv6, !v6.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 9, weight: .semibold))
+                    Text(v6)
+                        .font(.system(size: 11, design: .monospaced))
+                        .textSelection(.enabled)
+                    Text(L10n.s("隧道内 IPv6", "in-tunnel IPv6"))
+                        .font(.system(size: 9))
+                        .foregroundStyle(.white.opacity(0.3))
+                }
+                .foregroundStyle(Theme.accentSoft.opacity(0.9))
             }
 
             Button {

@@ -20,6 +20,9 @@ struct SetupView: View {
     @State private var serverPort: String = "\(Profile.defaultServerPort)"
     @State private var shareBandwidth: Double = 10
     @State private var validation: String?
+    /// A secret already exists in the Keychain for this profile id.
+    @State private var hasStoredToken = false
+    @State private var revealing = false
 
     var body: some View {
         ZStack {
@@ -80,14 +83,42 @@ struct SetupView: View {
 
     private var credentialsCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            fieldLabel(L10n.s("Token", "Token"), hint: L10n.s("控制台「我的」页面里的那串数字", "The numeric token from console.openp2p.cn"))
-            TextField("", text: $token, prompt: Text("1234567890").foregroundStyle(.white.opacity(0.25)))
-                .keyboardType(.numberPad)
-                .textContentType(.oneTimeCode)
-                .font(.system(size: 16, design: .monospaced))
+            fieldLabel(L10n.s("Token", "Token"),
+                       hint: L10n.s("控制台「我的」页面里的那串数字，保存在钥匙串", "Numeric token from console.openp2p.cn; stored in the Keychain"))
+
+            if hasStoredToken && token.isEmpty {
+                HStack(spacing: 10) {
+                    Image(systemName: "lock.shield.fill")
+                        .foregroundStyle(Theme.online)
+                    Text(L10n.s("已保存在钥匙串", "Stored in the Keychain"))
+                        .font(.system(size: 14, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.7))
+                    Spacer()
+                    Button {
+                        Task { await reveal() }
+                    } label: {
+                        if revealing {
+                            ProgressView().controlSize(.mini).tint(.white)
+                        } else {
+                            Text(L10n.s("查看 / 更换", "Reveal / replace"))
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                    }
+                    .foregroundStyle(Theme.accent)
+                    .buttonStyle(.plain)
+                }
                 .padding(12)
                 .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.06)))
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.cardStroke, lineWidth: 1))
+            } else {
+                TextField("", text: $token, prompt: Text("1234567890").foregroundStyle(.white.opacity(0.25)))
+                    .keyboardType(.numberPad)
+                    .textContentType(.oneTimeCode)
+                    .font(.system(size: 16, design: .monospaced))
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.06)))
+                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.cardStroke, lineWidth: 1))
+            }
 
             fieldLabel(L10n.s("节点名", "Node name"), hint: L10n.s("至少 8 个字符，网络内唯一", "8+ characters, unique in the network"))
             TextField("", text: $nodeName, prompt: Text("iphone-ios").foregroundStyle(.white.opacity(0.25)))
@@ -205,7 +236,9 @@ struct SetupView: View {
     }
 
     private func syncFromProfile() {
-        token = profile.token
+        // The token never comes from the profile any more; only its presence.
+        token = ""
+        hasStoredToken = profile.hasToken || TokenVault.hasToken(for: profile.id)
         nodeName = profile.nodeName
         displayName = profile.name
         serverHost = profile.serverHost
@@ -213,9 +246,21 @@ struct SetupView: View {
         shareBandwidth = Double(profile.shareBandwidth)
     }
 
+    private func reveal() async {
+        revealing = true
+        defer { revealing = false }
+        guard let secret = await model.revealToken() else { return }
+        token = secret
+        validation = nil
+    }
+
     private func save() {
         let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedToken.isEmpty, trimmedToken.allSatisfy(\.isNumber) else {
+        if trimmedToken.isEmpty && !hasStoredToken {
+            validation = L10n.s("请填写 Token", "Token is required")
+            return
+        }
+        if !trimmedToken.isEmpty && !trimmedToken.allSatisfy(\.isNumber) {
             validation = L10n.s("Token 必须是纯数字", "Token must be numeric")
             return
         }
@@ -231,14 +276,15 @@ struct SetupView: View {
         }
         validation = nil
 
-        profile.token = trimmedToken
         profile.nodeName = name
         profile.name = displayName.isEmpty ? L10n.s("我的设备", "My device") : displayName
         profile.serverHost = serverHost.isEmpty ? Profile.defaultServerHost : serverHost
         profile.serverPort = port
         profile.shareBandwidth = Int(shareBandwidth)
+        profile.hasToken = hasStoredToken || !trimmedToken.isEmpty
 
-        model.saveProfile(profile)
+        model.saveProfile(profile, token: trimmedToken.isEmpty ? nil : trimmedToken)
+        hasStoredToken = true
         if isOnboarding {
             model.show(L10n.s("配置已保存，开启连接即可入网", "Saved — turn on the tunnel to join"))
         } else {

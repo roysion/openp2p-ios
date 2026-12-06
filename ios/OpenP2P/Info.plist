@@ -44,6 +44,8 @@
 	</array>
 	<key>UIUserInterfaceStyle</key>
 	<string>Dark</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>使用 Face ID 保护保存在钥匙串中的 OpenP2P Token，并在连接前验证身份。</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 </dict>

@@ -67,6 +67,7 @@ func (oConn *overlayConn) run() {
 			gLog.d("oid:%d overlayConn read error:%s,close it", oConn.id, err)
 			break
 		}
+		CountForwardRx(dataLen)
 		payload := readBuff[:dataLen]
 		if oConn.app.key != 0 {
 			payload, _ = encryptBytes(oConn.app.appKeyBytes, encryptData, readBuff[:dataLen], dataLen)
@@ -137,12 +138,17 @@ func (oConn *overlayConn) Write(buff []byte) (n int, err error) {
 		}
 		if err != nil {
 			oConn.running = false
+		} else {
+			CountForwardTx(n)
 		}
 		return
 	}
 	if oConn.connTCP != nil {
 		err = writeFull(oConn.connTCP, buff)
 		n = len(buff)
+		if err == nil {
+			CountForwardTx(n)
+		}
 	}
 
 	if err != nil {

@@ -58,6 +58,7 @@ func IOSRun(baseDir, token string, shareBandwidth, logLevel int) error {
 		return fmt.Errorf("mkdir baseDir: %w", err)
 	}
 	ResetIOSTun()
+	ResetBandwidth()
 
 	go func() {
 		n := RunAsModule(baseDir, token, shareBandwidth, logLevel)
@@ -152,18 +153,20 @@ func IOSStatusJSON() string {
 		Mode           string     `json:"mode"`
 		TunnelNum      int32      `json:"tunnelNum"`
 		Nodes          []nodeView `json:"nodes"`
+		BandwidthSnapshot
 	}
 
 	st := statusView{
-		Version:        OpenP2PVersion,
-		Node:           gConf.Network.Node,
-		User:           gConf.Network.User,
-		TokenSet:       gConf.Network.Token != 0,
-		NatType:        gConf.Network.natType,
-		PublicIP:       gConf.Network.publicIP,
-		IPv6:           gConf.IPv6(),
-		LanIP:          gConf.Network.localIP,
-		ShareBandwidth: gConf.Network.ShareBandwidth,
+		Version:           OpenP2PVersion,
+		Node:              gConf.Network.Node,
+		User:              gConf.Network.User,
+		TokenSet:          gConf.Network.Token != 0,
+		NatType:           gConf.Network.natType,
+		PublicIP:          gConf.Network.publicIP,
+		IPv6:              gConf.IPv6(),
+		LanIP:             gConf.Network.localIP,
+		ShareBandwidth:    gConf.Network.ShareBandwidth,
+		BandwidthSnapshot: Bandwidth(),
 	}
 	if GNetwork != nil {
 		st.Online = GNetwork.online

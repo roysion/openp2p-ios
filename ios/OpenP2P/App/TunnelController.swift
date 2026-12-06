@@ -3,8 +3,13 @@ import NetworkExtension
 import Combine
 
 /// Owns the `NETunnelProviderManager` lifecycle and the provider message
-/// channel. Everything user-facing goes through here; no view touches
-/// NetworkExtension directly.
+/// channel. Every view goes through here; no screen touches NetworkExtension
+/// directly.
+///
+/// The node token is passed in per call and written into
+/// `NETunnelProviderProtocol.providerConfiguration` — the system stores the VPN
+/// profile in its own protected store, and the extension reads it from there.
+/// This is the only way the extension ever sees the secret.
 @MainActor
 final class TunnelController: NSObject, ObservableObject {
 
@@ -61,19 +66,23 @@ final class TunnelController: NSObject, ObservableObject {
 
     // MARK: - Start / stop
 
-    func connect(profile: Profile) async {
-        guard profile.isConfigured else {
-            lastError = L10n.s("请先填写 Token 与节点名", "Token and node name are required")
+    func connect(profile: Profile, token: String) async {
+        guard profile.nodeName.count >= Profile.minNodeNameLength else {
+            lastError = L10n.s("节点名至少 8 个字符", "Node name needs at least 8 characters")
+            return
+        }
+        guard !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            lastError = L10n.s("请先填写 Token", "Token is required")
             return
         }
         lastError = nil
         do {
-            let manager = try await installManager(profile: profile)
+            let manager = try await installManager(profile: profile, token: token)
             self.manager = manager
             manager.connection.startVPNTunnel()
             status = manager.connection.status
         } catch {
-            // Missing entitlement / user denied the VPN profile ends up here.
+            // Missing entitlement / user denied the VPN profile lands here.
             lastError = error.localizedDescription
         }
     }
@@ -85,12 +94,12 @@ final class TunnelController: NSObject, ObservableObject {
     }
 
     /// Reinstall the provider configuration without changing connection state.
-    /// Used when the active profile's token or node name was edited.
-    func updateConfiguration(profile: Profile) async throws {
-        _ = try await installManager(profile: profile)
+    /// Used when the active profile's node name or server changed.
+    func updateConfiguration(profile: Profile, token: String) async throws {
+        _ = try await installManager(profile: profile, token: token)
     }
 
-    private func installManager(profile: Profile) async throws -> NETunnelProviderManager {
+    private func installManager(profile: Profile, token: String) async throws -> NETunnelProviderManager {
         let existing = try await NETunnelProviderManager.loadAllFromPreferences()
         let manager = existing.first ?? NETunnelProviderManager()
 
@@ -98,7 +107,7 @@ final class TunnelController: NSObject, ObservableObject {
         proto.providerBundleIdentifier = AppGroup.tunnelBundleIdentifier
         proto.serverAddress = profile.serverHost
         proto.username = profile.nodeName
-        proto.providerConfiguration = ["config": try Self.configString(profile: profile)]
+        proto.providerConfiguration = ["config": try Self.configString(profile: profile, token: token)]
 
         manager.protocolConfiguration = proto
         manager.localizedDescription = "OpenP2P · \(profile.name)"
@@ -111,11 +120,11 @@ final class TunnelController: NSObject, ObservableObject {
         return manager
     }
 
-    static func configString(profile: Profile) throws -> String {
+    static func configString(profile: Profile, token: String) throws -> String {
         let config = TunnelConfig(
             profileID: profile.id,
             baseDir: AppGroup.profileDirectory(profile.id).path,
-            token: profile.token.trimmingCharacters(in: .whitespacesAndNewlines),
+            token: token.trimmingCharacters(in: .whitespacesAndNewlines),
             nodeName: profile.nodeName,
             serverHost: profile.serverHost,
             serverPort: profile.serverPort,
@@ -148,10 +157,5 @@ final class TunnelController: NSObject, ObservableObject {
                 continuation.resume(returning: nil)
             }
         }
-    }
-
-    func decode<T: Decodable>(_ type: T.Type, from data: Data?) -> T? {
-        guard let data else { return nil }
-        return try? JSONDecoder().decode(type, from: data)
     }
 }

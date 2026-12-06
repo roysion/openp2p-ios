@@ -37,6 +37,7 @@ enum TunnelNetworking {
         var settings: NEPacketTunnelNetworkSettings
         var config: SDWANConfig
         var virtualIPv4: String
+        var virtualIPv6: String?
         var includedRoutes: [String]
         var excludedRoutes: [String]
     }
@@ -119,7 +120,21 @@ enum TunnelNetworking {
         settings.ipv4Settings = ipv4
         settings.dnsSettings = NEDNSSettings(servers: ["223.5.5.5", "119.29.29.29"])
 
+        // IPv6: openp2p's SDWAN membership is IPv4-only, so the client provides
+        // its own ULA addressing layer. Assigning a /64 with only that prefix
+        // routed into the tunnel keeps IPv6 traffic that is *not* ours on the
+        // physical interface (no default v6 route, no leak) while giving apps a
+        // stable IPv6 handle for this node.
+        let ula = ULA.addressing(network: subnet, virtualIPv4: me.ip)
+        if let ula {
+            let ipv6 = NEIPv6Settings(addresses: [ula.address], networkPrefixLengths: [64])
+            ipv6.includedRoutes = [NEIPv6Route(destinationAddress: ula.prefixAddress,
+                                              networkPrefixLength: 64)]
+            settings.ipv6Settings = ipv6
+        }
+
         return Result(settings: settings, config: cfg, virtualIPv4: me.ip,
+                      virtualIPv6: ula?.address,
                       includedRoutes: included, excludedRoutes: excluded)
     }
 
@@ -197,6 +212,51 @@ extension NEIPv4Route {
         guard let c = CIDR(cidr) else { return nil }
         self.init(destinationAddress: CIDR.dotted(c.address),
                   subnetMask: c.maskDotted)
+    }
+}
+
+// MARK: - IPv6 ULA addressing
+
+/// Deterministic IPv6 addressing for a SDWAN network.
+///
+/// openp2p's SDWAN membership carries IPv4 addresses only (the `SDWANInfo`
+/// struct in the core has no v6 field), so the client supplies its own ULA
+/// layer: one /64 per network derived from the gateway CIDR, with the node's
+/// virtual IPv4 in the interface identifier. The same device therefore always
+/// gets the same address, and the address is readable as the IPv4 it maps to
+/// (`fd1a:2b3c:4d5e::a02:305` for `10.2.3.5`).
+enum ULA {
+    struct Addressing {
+        let address: String        // fdxx:xxxx:xxxx::a02:305
+        let prefixAddress: String  // fdxx:xxxx:xxxx::   (NEIPv6Route wants an address)
+        let prefix: String         // fdxx:xxxx:xxxx::/64
+    }
+
+    static func addressing(network: CIDR, virtualIPv4: String) -> Addressing? {
+        guard let v4 = CIDR.parseIPv4(virtualIPv4) else { return nil }
+        let hash = fnv1a("openp2p/ula/" + network.description)
+        // 0xfd + 40 bits of the network hash
+        let group0 = UInt16(0xfd00) | UInt16((hash >> 40) & 0xff)
+        let group1 = UInt16((hash >> 24) & 0xffff)
+        let group2 = UInt16((hash >> 8) & 0xffff)
+        // interface identifier = virtual IPv4, so the address stays guessable
+        let group6 = UInt16((v4 >> 16) & 0xffff)
+        let group7 = UInt16(v4 & 0xffff)
+
+        let base = String(format: "%x:%x:%x", group0, group1, group2)
+        let host = String(format: "%x:%x", group6, group7)
+        return Addressing(address: "\(base)::\(host)",
+                          prefixAddress: "\(base)::",
+                          prefix: "\(base)::/64")
+    }
+
+    private static func fnv1a(_ text: String) -> UInt64 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x1000_0000_01b3
+        }
+        return hash
     }
 }
 

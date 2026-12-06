@@ -9,6 +9,8 @@ struct SettingsView: View {
     @State private var language: L10n.Lang = L10n.lang
     @State private var showAddProfile = false
     @State private var newProfileName = ""
+    @State private var biometricsToggle = false
+    @State private var biometricBusy = false
 
     var body: some View {
         NavigationStack {
@@ -18,6 +20,7 @@ struct SettingsView: View {
                     VStack(spacing: 16) {
                         profileSection
                         deviceSection
+                        securitySection
                         interfaceSection
                         aboutSection
                     }
@@ -41,7 +44,10 @@ struct SettingsView: View {
                 }
                 Button(L10n.s("取消", "Cancel"), role: .cancel) { newProfileName = "" }
             }
-            .onAppear(perform: syncDrafts)
+            .onAppear {
+                syncDrafts()
+                biometricsToggle = model.biometricsRequired
+            }
             .onChange(of: model.activeProfile) { _ in syncDrafts() }
         }
     }
@@ -196,6 +202,65 @@ struct SettingsView: View {
         .glassCard(padding: 16)
     }
 
+    // MARK: - Security
+
+    private var securitySection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionHeader(title: L10n.s("安全", "Security"), trailing: nil)
+
+            Toggle(isOn: $biometricsToggle) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "faceid")
+                            .font(.system(size: 13))
+                        Text(L10n.s("\(TokenVault.biometryLabel) 保护", "\(TokenVault.biometryLabel) protection"))
+                            .font(.system(size: 14, weight: .medium))
+                    }
+                    Text(L10n.s("Token 用生物识别封存；连接前与查看 Token 时都需要验证",
+                                "Seals the token behind biometrics; required to connect and to reveal it"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.4))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(Theme.accent)
+            .disabled(!TokenVault.biometricsAvailable || biometricBusy)
+            .onChange(of: biometricsToggle) { newValue in
+                guard newValue != model.biometricsRequired else { return }
+                biometricBusy = true
+                Task {
+                    await model.setBiometricRequirement(newValue)
+                    // The model is the source of truth: resync if the user
+                    // cancelled or biometrics are unavailable.
+                    biometricsToggle = model.biometricsRequired
+                    biometricBusy = false
+                }
+            }
+
+            if !TokenVault.biometricsAvailable {
+                Text(L10n.s("本机未启用 Face ID / Touch ID，Token 仍保存在钥匙串，但无法用生物识别封存。",
+                            "Biometrics are not set up on this device. The token stays in the Keychain without biometric sealing."))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.35))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider().overlay(Color.white.opacity(0.07))
+
+            HStack(spacing: 8) {
+                Image(systemName: "key.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.4))
+                Text(L10n.s("Token 只存在钥匙串，不会写入配置文件；隧道扩展从系统的 VPN 配置里取用。",
+                            "The token never touches config files; the extension receives it from the system VPN configuration."))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.35))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .glassCard(padding: 16)
+    }
+
     // MARK: - Interface
 
     private var interfaceSection: some View {
@@ -277,6 +342,7 @@ struct SettingsView: View {
         guard let profile = model.activeProfile else { return }
         nodeNameDraft = profile.nodeName
         shareBandwidth = Double(profile.shareBandwidth)
+        biometricsToggle = model.biometricsRequired
     }
 }
 

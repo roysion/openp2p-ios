@@ -2,20 +2,35 @@ import Foundation
 import NetworkExtension
 import Combine
 import SwiftUI
+import LocalAuthentication
 
 /// Single source of truth for the UI.
 ///
 /// The extension is the authority on live state; this model polls its status
-/// file, sends commands over the provider message channel and keeps an offline
-/// view of the core's `config.json` so the app is useful before connecting.
+/// file, derives traffic rates from the core's monotonic byte counters, sends
+/// commands over the provider message channel, and keeps an offline view of the
+/// core's `config.json` so the app is useful before connecting.
 @MainActor
 final class AppModel: ObservableObject {
+
+    struct TrafficSample: Identifiable, Equatable {
+        let id = UUID()
+        var up: Double      // bytes per second, app -> network
+        var down: Double    // bytes per second, network -> app
+    }
 
     @Published private(set) var profiles: [Profile] = []
     @Published private(set) var activeProfile: Profile?
     @Published private(set) var snapshot: StatusSnapshot = .empty
     @Published private(set) var apps: [ForwardRuntime] = []
     @Published private(set) var logText: String = ""
+    @Published private(set) var upRate: Double = 0
+    @Published private(set) var downRate: Double = 0
+    @Published private(set) var trafficHistory: [TrafficSample] = []
+
+    @Published var biometricsRequired: Bool {
+        didSet { UserDefaults.standard.set(biometricsRequired, forKey: AppModel.biometricsKey) }
+    }
     @Published var toast: String?
 
     let tunnel = TunnelController()
@@ -23,7 +38,12 @@ final class AppModel: ObservableObject {
     private var pollTask: Task<Void, Never>?
     private var statusCancellable: AnyCancellable?
 
+    private static let biometricsKey = "security.requireBiometrics"
+    private static let historyLength = 60          // 60 samples x 2s = 2 minutes
+    private var lastCounters: (rx: Int64, tx: Int64, uptime: Int64)?
+
     init() {
+        biometricsRequired = UserDefaults.standard.bool(forKey: AppModel.biometricsKey)
         store.load()
         profiles = store.profiles
         activeProfile = store.active
@@ -44,9 +64,6 @@ final class AppModel: ObservableObject {
     private func bootstrap() async {
         await tunnel.refresh()
         await refreshApps()
-        if let profile = activeProfile, profile.isConfigured, tunnel.isConnected {
-            await refreshStatusFromProvider()
-        }
     }
 
     private func startPolling() {
@@ -61,27 +78,67 @@ final class AppModel: ObservableObject {
     }
 
     private func tick() async {
-        // Fast path: the extension writes a snapshot file every 2s.
-        if let profile = activeProfile {
-            if let snap = AppGroup.read(StatusSnapshot.self, from: AppGroup.statusURL(profile.id)) {
-                if snap != snapshot { snapshot = snap }
-            }
+        if let profile = activeProfile,
+           let snap = AppGroup.read(StatusSnapshot.self, from: AppGroup.statusURL(profile.id)) {
+            if snap != snapshot { apply(snapshot: snap) }
         }
-        // Slow path: ask the extension directly for port-forward state.
         if tunnel.isConnected {
             await refreshApps()
         }
     }
 
+    /// Stores the snapshot and turns the monotonic counters into a rate.
+    private func apply(snapshot new: StatusSnapshot) {
+        snapshot = new
+        let counters = (rx: new.totalRxBytes, tx: new.totalTxBytes, uptime: new.uptimeMs)
+        defer { lastCounters = counters }
+        guard let previous = lastCounters, counters.uptime > previous.uptime else { return }
+
+        let seconds = Double(counters.uptime - previous.uptime) / 1000.0
+        guard seconds > 0.05 else { return }
+        let rx = Double(counters.rx - previous.rx) / seconds
+        let tx = Double(counters.tx - previous.tx) / seconds
+
+        // Smooth a little so the number does not flicker every 2s window.
+        upRate = upRate * 0.4 + max(0, rx) * 0.6
+        downRate = downRate * 0.4 + max(0, tx) * 0.6
+        trafficHistory.append(TrafficSample(up: upRate, down: downRate))
+        if trafficHistory.count > Self.historyLength {
+            trafficHistory.removeFirst(trafficHistory.count - Self.historyLength)
+        }
+    }
+
+    private func resetRates() {
+        upRate = 0
+        downRate = 0
+        lastCounters = nil
+        trafficHistory.removeAll()
+    }
+
     // MARK: - Profiles
 
-    func saveProfile(_ profile: Profile) {
-        store.upsert(profile)
+    /// Saves a profile. `token` is optional: pass a new secret to rotate the
+    /// Keychain item, or nil to keep the existing one.
+    func saveProfile(_ profile: Profile, token: String? = nil) {
+        var stored = profile
+        if let token, !token.isEmpty {
+            do {
+                try TokenVault.save(token, for: profile.id, requireBiometrics: biometricsRequired)
+                stored.hasToken = true
+            } catch {
+                show(error.localizedDescription)
+                stored.hasToken = TokenVault.hasToken(for: profile.id)
+            }
+        } else {
+            stored.hasToken = TokenVault.hasToken(for: profile.id)
+        }
+        stored.token = ""
+        store.upsert(stored)
         profiles = store.profiles
-        if store.activeID == profile.id { activeProfile = profile }
+        if store.activeID == stored.id { activeProfile = stored }
         Task {
-            if tunnel.isConnected {
-                try? await tunnel.updateConfiguration(profile: profile)
+            if tunnel.isConnected, let secret = try? currentToken(for: stored) {
+                try? await tunnel.updateConfiguration(profile: stored, token: secret)
             }
         }
     }
@@ -89,7 +146,6 @@ final class AppModel: ObservableObject {
     func addProfile(named name: String) {
         var profile = ProfileStore.bootstrapProfile()
         profile.name = name.isEmpty ? L10n.s("新配置", "New profile") : name
-        // Two devices must not share a node name inside one account.
         var candidate = profile.nodeName
         var suffix = 2
         while profiles.contains(where: { $0.nodeName == candidate }) {
@@ -108,17 +164,75 @@ final class AppModel: ObservableObject {
         if tunnel.isConnected { Task { await tunnel.disconnect() } }
         snapshot = .empty
         apps = []
+        resetRates()
     }
 
     func activate(_ profile: Profile) {
         store.setActive(profile.id)
         activeProfile = profile
         profiles = store.profiles
+        resetRates()
         Task {
             if tunnel.isConnected {
                 await tunnel.disconnect()
-                await tunnel.connect(profile: profile)
+                await connect()
             }
+        }
+    }
+
+    /// Reads the token for a profile. Prompts for biometrics when the item is
+    /// ACL-protected and no authenticated context was supplied.
+    func currentToken(for profile: Profile, context: LAContext? = nil) throws -> String {
+        try TokenVault.load(for: profile.id,
+                            prompt: L10n.s("验证身份以使用 Token", "Authenticate to unlock the token"),
+                            context: context)
+    }
+
+    /// Used by the setup screen to reveal a stored token behind Face ID.
+    func revealToken() async -> String? {
+        guard let profile = activeProfile else { return nil }
+        if biometricsRequired || TokenVault.biometricsAvailable {
+            switch await TokenVault.authenticate(reason: L10n.s("验证身份以查看 Token", "Authenticate to reveal the token")) {
+            case .failure(let error):
+                show(error.localizedDescription)
+                return nil
+            case .success(let context):
+                return try? currentToken(for: profile, context: context)
+            }
+        }
+        return try? currentToken(for: profile)
+    }
+
+    /// Switching the requirement re-seals the existing token with (or without)
+    /// the biometric ACL, so the setting is never cosmetic.
+    func setBiometricRequirement(_ enabled: Bool) async {
+        guard let profile = activeProfile else {
+            biometricsRequired = enabled
+            return
+        }
+        guard TokenVault.biometricsAvailable else {
+            show(L10n.s("本设备未启用 Face ID / Touch ID", "Biometrics are not enabled on this device"))
+            return
+        }
+        var context: LAContext?
+        switch await TokenVault.authenticate(reason: L10n.s("验证身份以修改保护方式", "Authenticate to change protection")) {
+        case .failure(let error):
+            show(error.localizedDescription)
+            return
+        case .success(let ctx):
+            context = ctx
+        }
+        guard let token = try? currentToken(for: profile, context: context) else {
+            show(L10n.s("无法读取 Token", "Could not read the token"))
+            return
+        }
+        do {
+            try TokenVault.save(token, for: profile.id, requireBiometrics: enabled)
+            biometricsRequired = enabled
+            show(enabled ? L10n.s("已开启 Face ID 保护", "Biometric protection on")
+                         : L10n.s("已关闭 Face ID 保护", "Biometric protection off"))
+        } catch {
+            show(error.localizedDescription)
         }
     }
 
@@ -126,12 +240,30 @@ final class AppModel: ObservableObject {
 
     func connect() async {
         guard let profile = activeProfile else { return }
-        await tunnel.connect(profile: profile)
-        if let error = tunnel.lastError { show(error) }
+
+        var context: LAContext?
+        if biometricsRequired {
+            switch await TokenVault.authenticate(reason: L10n.s("验证身份后连接", "Authenticate to connect")) {
+            case .failure(let error):
+                show(error.localizedDescription)
+                return
+            case .success(let ctx):
+                context = ctx
+            }
+        }
+
+        do {
+            let token = try currentToken(for: profile, context: context)
+            await tunnel.connect(profile: profile, token: token)
+            if let error = tunnel.lastError { show(error) }
+        } catch {
+            show(error.localizedDescription)
+        }
     }
 
     func disconnect() async {
         await tunnel.disconnect()
+        resetRates()
     }
 
     var isConnected: Bool { tunnel.isConnected }
@@ -292,12 +424,6 @@ final class AppModel: ObservableObject {
 
     // MARK: - Helpers
 
-    private func refreshStatusFromProvider() async {
-        guard let data = await tunnel.send(action: "status"),
-              let snap = try? JSONDecoder().decode(StatusSnapshot.self, from: data) else { return }
-        snapshot = snap
-    }
-
     func show(_ message: String) {
         toast = message
         Task {
@@ -309,5 +435,30 @@ final class AppModel: ObservableObject {
     static func encode(_ app: ForwardApp) -> String {
         guard let data = try? JSONEncoder().encode(app) else { return "{}" }
         return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Human-readable bytes/sec, e.g. "1.2 MB/s".
+    static func formatRate(_ bytesPerSecond: Double) -> String {
+        let units = ["B/s", "KB/s", "MB/s", "GB/s"]
+        var value = max(0, bytesPerSecond)
+        var unit = 0
+        while value >= 1024, unit < units.count - 1 {
+            value /= 1024
+            unit += 1
+        }
+        let digits = value < 10 ? 1 : 0
+        return String(format: "%.\(digits)f %@", value, units[unit])
+    }
+
+    /// Human-readable totals, e.g. "128 MB".
+    static func formatBytes(_ bytes: Int64) -> String {
+        let units = ["B", "KB", "MB", "GB", "TB"]
+        var value = Double(max(0, bytes))
+        var unit = 0
+        while value >= 1024, unit < units.count - 1 {
+            value /= 1024
+            unit += 1
+        }
+        return String(format: value < 10 ? "%.1f %@" : "%.0f %@", value, units[unit])
     }
 }

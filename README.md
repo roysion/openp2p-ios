@@ -17,9 +17,12 @@ iOS 客户端。功能对齐桌面端与 Android 端：**SDWAN 组网（VPN 模�
 | --- | --- |
 | SDWAN 组网 | 设备拿到 SDWAN 虚拟 IP，可直接访问其它节点的虚拟 IP，以及节点声明的内网网段（如 `192.168.24.0/22`） |
 | 分流式 VPN | 只把虚拟网段 + 各节点 resource 路由进隧道，其余流量继续走 Wi-Fi/蜂窝，不拖慢日常上网 |
+| 隧道内 IPv6 | 每个网络分配一个 ULA `/64`（由网关 CIDR 推导），本机地址由虚拟 IPv4 映射而来，如 `fd1a:2b3c:4d5e::a02:305`；只把该 `/64` 导入隧道，v6 不外泄 |
 | P2PApp 端口转发 | 在 iOS 本地监听 `127.0.0.1:<端口>`，把对端节点的 SSH / RDP / HTTP / VNC 映射到手机上，任何 App（浏览器、SSH 客户端）都能直连 |
 | 应用管理 | 增删改转发规则、启停、编辑目标地址、白名单、强制中转 |
-| 状态显示 | 虚拟 IP、网关、MTU、NAT 类型、同网段成员、每条转发的链路类型（直连 / 打洞 / 中转）与状态 |
+| 状态显示 | 虚拟 IP / 隧道内 IPv6、网关、MTU、NAT 类型、同网段成员、每条转发的链路类型（直连 / 打洞 / 中转）与状态 |
+| 实时速率 | 上下行速率 + 最近 2 分钟曲线 + 会话累计流量；字节计数在 Go 核心侧，不靠 UI 估算 |
+| 安全 | Token 只存在钥匙串；可开 Face ID / Touch ID 封存，连接前与查看 Token 时都要验证 |
 | 多配置 | 多个 token / 多套节点名，一键切换（例如公司网络与家里网络） |
 | 诊断 | 客户端日志按级别着色、可分享导出；一键查看核心版本、NAT 类型、公网 IP |
 
@@ -115,6 +118,17 @@ brew install xcodegen
 
 会分别以 `windows` / `darwin` / `ios` 三种目标编译核心并跑 `go vet`，确认 iOS 补丁没有破坏其它平台。
 
+### 4.4 推送与 CI（网络受限时也能用）
+
+`github.com:443` 被墙、但 `api.github.com` 可用的环境里，`git push` 连不上。用 Git Data API 推送：
+
+```bash
+python scripts/publish.py --token <PAT> --repo openp2p-ios --visibility public --trigger --watch
+```
+
+它会建仓库（已存在则复用）、把工作区所有受 git 跟踪的文件按 blob→tree→commit→ref 推上去，
+可选触发 `ios` workflow 并在失败时打印编译错误行。
+
 > 网络提示（中国大陆）：`gosrc/go.mod` 依赖较多，建议设置
 > `GOPROXY=https://goproxy.cn,direct`、`GOSUMDB=sum.golang.google.cn`。
 
@@ -138,14 +152,17 @@ brew install xcodegen
 - **必须付费开发者账号**：Network Extension 权限无法用免费账号签名，这不是代码能绕过的事。
 - **未签名 ipa 不能直接装**：需要重签；签名后 entitlements 必须包含
   `packet-tunnel-provider` 与 App Group。
-- **IPv6 未配置**：隧道当前只下发 IPv4 地址与路由；IPv6 报文会被透传但不会为设备分配 IPv6 地址。
-  上游核心支持 IPv6 打洞，iOS 侧的 IPv6 寻址在 Roadmap 里。
-- **扩展内存有限**：iOS 会给 Network Extension 约 50MB 内存预算，大流量长连接建议
-  在需要时再开隧道（不做常驻）。
-- **Token 存储**：当前保存在 App Group 容器的 `profiles.json`（沙盒内，未加密）。
-  Roadmap：迁移到 Keychain + Face ID 解锁。
-- **P2PApp 监听地址**：iOS 扩展里监听 `0.0.0.0` 没有意义（其它设备访问不到手机的回环），
-  所以默认只绑 `127.0.0.1`，即"本机自用"模式；如需局域网内其它设备访问，用 SDWAN 虚拟 IP 直连更合理。
+- **IPv6 是客户端侧寻址**：openp2p 的 `SDWANInfo` 只有 IPv4 字段，所以隧道内的 IPv6 是我们自己
+  分配的 ULA `/64`（网关 CIDR 推导 + 虚拟 IPv4 映射），**节点之间仍然用 IPv4 通信**。
+  要做端到端 IPv6 需要上游在 SDWAN 协议里加 v6 地址与路由，那属于核心改动，不在本仓库范围。
+  好处是 iOS 侧已经具备 v6 地址与路由骨架：上游一旦支持，只需把 ULA 换成服务端下发的 v6 地址。
+- **扩展内存有限**：iOS 给 Network Extension 约 50MB 预算，大流量长连接建议按需开启隧道。
+- **Token 存储**：Keychain（`kSecClassGenericPassword`，本机专用）。开启「Face ID 保护」后
+  条目带 `.biometryCurrentSet` ACL，换脸/换指纹即失效；隧道扩展不从钥匙串读取，而是从
+  `NETunnelProviderProtocol.providerConfiguration` 拿到 token —— 这份配置由 App 在生物识别
+  通过之后才写入。
+- **P2PApp 监听地址**：iOS 扩展里监听 `0.0.0.0` 没有意义（外部设备访问不到手机回环），
+  所以默认只绑 `127.0.0.1`，即"本机自用"模式；局域网其它设备访问请走 SDWAN 虚拟 IP。
 - **控制台改动延迟**：控制台对 P2PApp 的增删改通过 push 下发，客户端下一次上报周期内生效。
 
 ## 7. 目录

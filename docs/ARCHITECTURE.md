@@ -85,7 +85,21 @@ SDWAN 配置变化时把 JSON 推给宿主（Android VpnService / iOS packet tun
 
 `getOsName()` 在 iOS 下直接返回 `"iOS"`：`sw_vers` 不存在，且 `exec` 在扩展里不可用。
 
-### 3.7 `iosapi/`（新增，gomobile 绑定层）
+### 3.7 `core/bandwidth.go` + `core/overlay.go`（新增计数器）
+
+速率显示必须来自真实字节数，不能让 UI 估算：
+
+| 计数器 | 打点位置 | 语义 |
+| --- | --- | --- |
+| `tunRxBytes` | `optun_ios.go` 的 `Read`（tun → core） | App 上行 |
+| `tunTxBytes` | `optun_ios.go` 的 `Write`（core → tun） | App 下行 |
+| `fwdRxBytes` | `overlay.go` 的 `overlayConn.run` 读出数据后 | 端口转发上行 |
+| `fwdTxBytes` | `overlay.go` 的 `overlayConn.Write` 写成功后 | 端口转发下行 |
+
+`Bandwidth()` 一起返回 `uptimeMs`（进程内单调时钟），宿主用两次采样的差分算速率，
+不依赖手机自己的时钟。`IOSRun` 启动时 `ResetBandwidth()`，避免切换配置后显示上一轮流量。
+
+### 3.8 `iosapi/`（新增，gomobile 绑定层）
 
 只暴露三个函数，减少生成的 Objective-C 选择器数量：
 
@@ -127,6 +141,44 @@ func WritePacket(data []byte) bool
 3. `includedRoutes` = 虚拟网段 + 各节点 `resource` 网段（跳过与本地物理网段重叠的，避免黑洞）
 4. `excludedRoutes` = 本机所在物理网段（防止控制服务器流量被绕进隧道）
 5. DNS 用 `223.5.5.5` / `119.29.29.29`（与 Android 端一致）
+
+## 4.4 凭据与生物识别
+
+```
+填写/更换 token
+   └─ TokenVault.save(token, requireBiometrics:)   → 钥匙串条目
+                                                        ├─ 关闭：AfterFirstUnlockThisDeviceOnly
+                                                        └─ 开启：SecAccessControl(.biometryCurrentSet)
+
+点击连接
+   ├─ biometricsRequired ? LAContext.evaluatePolicy → 得到已认证 ctx
+   ├─ TokenVault.load(context: ctx)                 → token（不再二次弹窗）
+   └─ NETunnelProviderProtocol.providerConfiguration["config"] = TunnelConfig(token)
+            └─ 系统保存 VPN 配置 → 扩展启动时读取
+```
+
+设计取舍：
+
+- **扩展不读钥匙串**。扩展进程没有 UI，任何需要用户交互的钥匙串条目光它读不到；把 token 放进
+  `providerConfiguration` 是对的做法 —— 系统会把它和自己的 VPN 配置一起保护，且 App 只有在
+  生物识别通过后才会写入。
+- **`profiles.json` 永远不会出现 token**：`Profile.encode(to:)` 只写 `hasToken` 布尔，
+  历史版本留下的 token 在 `ProfileStore.migrateLegacyTokens` 里迁进钥匙串后从文件抹掉。
+- **切换开关不是装饰**：`AppModel.setBiometricRequirement` 会先认证、读出 token，再按新保护方式
+  重新写回条目，所以 ACL 真的变了。
+- `TokenVault.hasToken` 用 `kSecUseAuthenticationUIFail` 做存在性检查，避免弹窗刷屏。
+
+## 4.5 IPv6 寻址（ULA）
+
+openp2p 的 `SDWANInfo.Nodes[].IP` 是 IPv4，协议里没有 v6 地址字段。因此 iOS 侧的 IPv6 分两层：
+
+1. **客户端侧寻址（已实现）**：`TunnelNetworking.ULA.addressing(network:virtualIPv4:)` 用
+   FNV-1a 把网关 CIDR 哈希成 40 bit global ID，拼成 `fdxx:xxxx:xxxx::/64`；接口标识取虚拟 IPv4，
+   于是 `10.2.3.5` → `fdxx:xxxx:xxxx::a02:305`。同一个设备永远得到同一个地址。
+   `NEIPv6Settings` 只把该 `/64` 作为 `includedRoutes`，不设默认路由 —— 这样 v6 不会抢走
+   正常上网流量，也不会因为只有 v4 的隧道而把 v6 黑洞掉。
+2. **端到端 v6（未实现，属上游范围）**：需要 SDWAN 协议下发 v6 地址/路由，并且核心的
+   `IPTree` 要支持 v6（现在是 `uint32`）。到时只需把 ULA 换成服务端地址，Swift 侧不用改。
 
 ## 5. 内存与性能
 

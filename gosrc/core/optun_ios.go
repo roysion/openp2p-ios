@@ -71,6 +71,7 @@ func (t *optun) Read(bufs [][]byte, sizes []int, offset int) (n int, err error) 
 		}
 		copy(bufs[0][offset:], pkt)
 		sizes[0] = len(pkt)
+		CountTunRx(len(pkt))
 		return 1, nil
 	case <-IOSStopTun:
 		return 0, errors.New("tun stopped")
@@ -82,6 +83,7 @@ func (t *optun) Write(bufs [][]byte, offset int) (int, error) {
 	copy(pkt, bufs[0][offset:])
 	select {
 	case IOSWriteTun <- pkt:
+		CountTunTx(len(pkt))
 		return len(pkt), nil
 	case <-IOSStopTun:
 		return 0, errors.New("tun stopped")

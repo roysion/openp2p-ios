@@ -30,6 +30,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var lastAppliedSignature = ""
     private var currentRoutes: [String] = []
     private var currentMTU = 1420
+    private var currentIPv6: String?
     private var networkSettingsApplied = false
 
     // MARK: - Tunnel lifecycle
@@ -157,6 +158,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         self.lastAppliedSignature = signature
                         self.currentRoutes = result.includedRoutes
                         self.currentMTU = result.config.mtu ?? self.currentMTU
+                        self.currentIPv6 = result.virtualIPv6
                         self.networkSettingsApplied = true
                         Log.tunnel.info("tunnel up virtualIP=\(result.virtualIPv4, privacy: .public) routes=\(result.includedRoutes.joined(separator: ","), privacy: .public)")
                     }
@@ -240,6 +242,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // The core reports the node name it logged in with; before the first
         // status reply the app still needs something to render.
         if snapshot.node.isEmpty { snapshot.node = tunnelConfig.nodeName }
+        snapshot.virtualIPv6 = currentIPv6
         AppGroup.write(snapshot, to: AppGroup.statusURL(tunnelConfig.profileID))
     }
 
