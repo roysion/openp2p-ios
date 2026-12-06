@@ -1,0 +1,236 @@
+import Foundation
+import NetworkExtension
+import Darwin
+
+/// SDWAN membership as pushed by the control server (`SDWANInfo` in Go).
+struct SDWANConfig: Decodable {
+    struct Node: Decodable {
+        var name: String
+        var ip: String
+        var resource: String?
+    }
+
+    var id: UInt64?
+    var name: String?
+    var gateway: String?
+    var mode: String?
+    var centralNode: String?
+    var tunnelNum: Int?
+    var mtu: Int?
+    var nodes: [Node]?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, gateway, mode, centralNode, tunnelNum, mtu
+        case nodes = "Nodes"
+    }
+}
+
+/// Turns an SDWAN push into `NEPacketTunnelNetworkSettings`.
+///
+/// The tunnel is *split*: only the virtual subnet and the resources advertised
+/// by peers are routed into it, so normal internet traffic keeps using the
+/// physical interface. That matches what the desktop client does with its
+/// per-prefix routes and what the Android VpnService.Builder does.
+enum TunnelNetworking {
+
+    struct Result {
+        var settings: NEPacketTunnelNetworkSettings
+        var config: SDWANConfig
+        var virtualIPv4: String
+        var includedRoutes: [String]
+        var excludedRoutes: [String]
+    }
+
+    enum BuildError: LocalizedError {
+        case noGateway
+        case badGateway(String)
+        case selfNotFound(String)
+        case noIPv4Address
+
+        var errorDescription: String? {
+            switch self {
+            case .noGateway: return "服务端未下发 SDWAN 网关"
+            case .badGateway(let g): return "网关格式不正确: \(g)"
+            case .selfNotFound(let n): return "SDWAN 成员列表中找不到本节点: \(n)"
+            case .noIPv4Address: return "无法从网关推导虚拟网段"
+            }
+        }
+    }
+
+    /// Conservative fallback used when the account has no SDWAN membership:
+    /// keep an interface with a loopback-only address and no routes, so the
+    /// extension stays alive and port forwards keep listening.
+    static func fallbackSettings(mtu: Int = 1420) -> NEPacketTunnelNetworkSettings {
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
+        let ipv4 = NEIPv4Settings(addresses: ["10.255.255.2"], subnetMasks: ["255.255.255.252"])
+        ipv4.includedRoutes = []
+        ipv4.excludedRoutes = [NEIPv4Route.default()]
+        settings.ipv4Settings = ipv4
+        settings.mtu = NSNumber(value: max(1280, min(mtu, 1500)))
+        return settings
+    }
+
+    static func build(json: String, nodeName: String, localNets: [CIDR] = LocalNetwork.currentIPv4Networks()) throws -> Result {
+        guard let data = json.data(using: .utf8) else {
+            throw BuildError.noGateway
+        }
+        let cfg = try JSONDecoder().decode(SDWANConfig.self, from: data)
+        guard let gateway = cfg.gateway, !gateway.isEmpty else {
+            throw BuildError.noGateway
+        }
+        guard let subnet = CIDR(gateway) else {
+            throw BuildError.badGateway(gateway)
+        }
+        let nodes = cfg.nodes ?? []
+        guard let me = nodes.first(where: { $0.name == nodeName }) else {
+            throw BuildError.selfNotFound(nodeName)
+        }
+
+        let mtu = max(1280, min(cfg.mtu ?? 1420, 1420))
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: gateway)
+        settings.mtu = NSNumber(value: mtu)
+
+        let ipv4 = NEIPv4Settings(addresses: [me.ip],
+                                  subnetMasks: [subnet.maskDotted])
+        var included: [String] = [subnet.description]
+        var excluded: [String] = []
+
+        // Every resource a peer advertises is reachable through that peer.
+        for node in nodes {
+            for raw in (node.resource ?? "").split(separator: ",") {
+                let cidrText = raw.trimmingCharacters(in: .whitespaces)
+                guard let cidr = CIDR(cidrText) else { continue }
+                // Skip resources that overlap a network this device is already
+                // attached to; routing them into the tunnel would blackhole
+                // them (same rule as the Go core's sdwan.init).
+                if localNets.contains(where: { $0.overlaps(cidr) }) { continue }
+                if !included.contains(cidr.description) { included.append(cidr.description) }
+            }
+        }
+
+        // The tunnel must not capture the control server itself or the device's
+        // own LAN, otherwise login traffic would loop back into the tunnel.
+        for local in localNets {
+            if !excluded.contains(local.description) { excluded.append(local.description) }
+        }
+
+        ipv4.includedRoutes = included.compactMap { NEIPv4Route(destinationAddress: $0) }
+        ipv4.excludedRoutes = excluded.compactMap { NEIPv4Route(destinationAddress: $0) }
+        settings.ipv4Settings = ipv4
+        settings.dnsSettings = NEDNSSettings(servers: ["223.5.5.5", "119.29.29.29"])
+
+        return Result(settings: settings, config: cfg, virtualIPv4: me.ip,
+                      includedRoutes: included, excludedRoutes: excluded)
+    }
+
+    /// Minimal settings that carry the SDWAN address but no routes yet; used
+    /// when we must bring the interface up before the membership arrives.
+    static func placeholderSettings(virtualIPv4: String, prefix: Int, mtu: Int) -> NEPacketTunnelNetworkSettings {
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "10.255.255.1")
+        let ipv4 = NEIPv4Settings(addresses: [virtualIPv4], subnetMasks: [CIDR.maskDotted(prefix: prefix)])
+        ipv4.includedRoutes = []
+        ipv4.excludedRoutes = [NEIPv4Route.default()]
+        settings.ipv4Settings = ipv4
+        settings.mtu = NSNumber(value: max(1280, min(mtu, 1420)))
+        return settings
+    }
+}
+
+// MARK: - CIDR helper
+
+struct CIDR: CustomStringConvertible, Equatable {
+    let address: UInt32
+    let prefix: Int
+
+    init?(_ text: String) {
+        let parts = text.split(separator: "/")
+        guard parts.count == 2,
+              let prefix = Int(parts[1]), prefix >= 0, prefix <= 32,
+              let addr = CIDR.parseIPv4(String(parts[0])) else { return nil }
+        self.prefix = prefix
+        self.address = addr & CIDR.mask(prefix)
+    }
+
+    init(address: UInt32, prefix: Int) {
+        self.address = address & CIDR.mask(prefix)
+        self.prefix = prefix
+    }
+
+    var maskDotted: String { CIDR.dotted(CIDR.mask(prefix)) }
+    var description: String { "\(CIDR.dotted(address))/\(prefix)" }
+
+    func overlaps(_ other: CIDR) -> Bool {
+        let mask = CIDR.mask(min(prefix, other.prefix))
+        return (address & mask) == (other.address & mask)
+    }
+
+    /// `NEIPv4Route(destinationAddress:)` needs "a.b.c.d/prefix", but the
+    /// initializer on iOS only takes a bare address; neighbours are derived by
+    /// the system from the tunnel's mask, so we route the network address.
+    static func neighbors(of ip: String, prefix: Int) -> [String] { [ip] }
+
+    static func parseIPv4(_ text: String) -> UInt32? {
+        let octets = text.split(separator: ".")
+        guard octets.count == 4 else { return nil }
+        var value: UInt32 = 0
+        for octet in octets {
+            guard let v = UInt32(octet), v <= 255 else { return nil }
+            value = (value << 8) | v
+        }
+        return value
+    }
+
+    static func dotted(_ value: UInt32) -> String {
+        "\((value >> 24) & 0xff).\((value >> 16) & 0xff).\((value >> 8) & 0xff).\(value & 0xff)"
+    }
+
+    static func mask(_ prefix: Int) -> UInt32 {
+        prefix == 0 ? 0 : UInt32.max << (32 - UInt32(prefix))
+    }
+
+    static func maskDotted(prefix: Int) -> String { dotted(mask(prefix)) }
+}
+
+extension NEIPv4Route {
+    /// Convenience initializer accepting "10.2.3.0/24".
+    convenience init?(destinationAddress cidr: String) {
+        guard let c = CIDR(cidr) else { return nil }
+        self.init(destinationAddress: CIDR.dotted(c.address),
+                  subnetMask: c.maskDotted)
+    }
+}
+
+// MARK: - Local networks
+
+enum LocalNetwork {
+    /// IPv4 networks the device is currently attached to, used to avoid
+    /// stealing routes the phone already has. Loopback is ignored.
+    static func currentIPv4Networks() -> [CIDR] {
+        var result: [CIDR] = []
+        var addrs: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrs) == 0, let first = addrs else { return result }
+        defer { freeifaddrs(addrs) }
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let ptr = cursor {
+            defer { cursor = ptr.pointee.ifa_next }
+            guard let sa = ptr.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let flags = Int32(ptr.pointee.ifa_flags)
+            guard flags & IFF_UP != 0, flags & IFF_LOOPBACK == 0 else { continue }
+            let name = String(cString: ptr.pointee.ifa_name)
+            guard !name.hasPrefix("utun"), !name.hasPrefix("ipsec"), !name.hasPrefix("ppp") else { continue }
+
+            let addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            var mask = sockaddr_in()
+            if let netmask = ptr.pointee.ifa_netmask {
+                mask = netmask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            }
+            let addrValue = UInt32(bigEndian: addr.s_addr)
+            let maskValue = UInt32(bigEndian: mask.sin_addr.s_addr)
+            guard maskValue != 0 else { continue }
+            let prefix = UInt32(maskValue).nonzeroBitCount
+            result.append(CIDR(address: addrValue, prefix: prefix))
+        }
+        return result
+    }
+}

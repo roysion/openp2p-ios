@@ -1,0 +1,278 @@
+import SwiftUI
+
+/// The home screen: one glance gives tunnel state, virtual IP, membership and
+/// the count of live port forwards.
+struct DashboardView: View {
+    @EnvironmentObject private var model: AppModel
+    @State private var busy = false
+
+    private var snapshot: StatusSnapshot { model.snapshot }
+    private var isConnected: Bool { model.isConnected }
+    private var activeApps: Int { model.apps.filter { $0.enabled }.count }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Theme.background
+                ScrollView {
+                    VStack(spacing: 16) {
+                        hero
+                        stats
+                        if !snapshot.peers.isEmpty {
+                            members
+                        }
+                        if snapshot.netName.isEmpty && isConnected {
+                            hint(L10n.s("尚未加入 SDWAN 网络",
+                                        "No SDWAN membership yet"),
+                                 L10n.s("到 console.openp2p.cn 的「网络」里把本设备加入一个网络，即可访问其它节点的虚拟 IP 与内网网段。加入后这里会自动出现成员列表。",
+                                        "Add this device to a network in the console to reach other nodes and their LAN subnets. The member list appears here automatically."))
+                        }
+                        forwardsCard
+                        footer
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 8)
+                    .padding(.bottom, 28)
+                }
+            }
+            .navigationTitle(L10n.s("网络", "Network"))
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    StatusPill(text: model.statusLabel,
+                               color: statusColor,
+                               pulsing: isConnected)
+                }
+            }
+        }
+    }
+
+    private var statusColor: Color {
+        switch model.tunnel.status {
+        case .connected: return Theme.online
+        case .connecting, .reasserting: return Theme.relay
+        case .disconnecting: return Theme.relay
+        default: return Theme.offline
+        }
+    }
+
+    // MARK: - Hero
+
+    private var hero: some View {
+        VStack(spacing: 18) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(L10n.s("当前节点", "This node"))
+                        .font(.system(size: 11, weight: .semibold))
+                        .tracking(1.1)
+                        .foregroundStyle(.white.opacity(0.45))
+                    Text(snapshot.node.isEmpty ? (model.activeProfile?.nodeName ?? "—") : snapshot.node)
+                        .font(.system(size: 22, weight: .bold, design: .rounded))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+                Spacer()
+                if let profile = model.activeProfile {
+                    Text(profile.name)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(Color.white.opacity(0.07)))
+                }
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(snapshot.virtualIP.isEmpty ? "—" : snapshot.virtualIP)
+                    .font(.system(size: 34, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(isConnected ? .white : .white.opacity(0.4))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                Text(L10n.s("虚拟 IP", "virtual IP"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.4))
+                Spacer()
+            }
+
+            Button {
+                Task {
+                    busy = true
+                    if isConnected || model.tunnel.status == .connecting {
+                        await model.disconnect()
+                    } else {
+                        await model.connect()
+                    }
+                    busy = false
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    if busy {
+                        ProgressView().tint(.black)
+                    } else {
+                        Image(systemName: isConnected ? "stop.fill" : "bolt.fill")
+                    }
+                    Text(isConnected
+                         ? L10n.s("断开连接", "Disconnect")
+                         : L10n.s("开启连接", "Connect"))
+                }
+            }
+            .buttonStyle(PrimaryButtonStyle(tint: isConnected ? Color.white.opacity(0.12) : Theme.accent,
+                                            filled: !isConnected))
+            .foregroundStyle(isConnected ? Color.white : Color.black)
+            .disabled(busy)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard(padding: 20)
+    }
+
+    // MARK: - Stats
+
+    private var stats: some View {
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
+                  spacing: 12) {
+            StatTile(title: L10n.s("NAT 类型", "NAT type"),
+                     value: snapshot.natTypeLabel,
+                     caption: snapshot.publicIP.isEmpty ? nil : snapshot.publicIP)
+            StatTile(title: L10n.s("网络", "Network"),
+                     value: snapshot.netName.isEmpty ? "—" : snapshot.netName,
+                     caption: snapshot.mode.isEmpty ? nil : snapshot.mode)
+            StatTile(title: L10n.s("网关 / MTU", "Gateway / MTU"),
+                     value: snapshot.gateway.isEmpty ? "—" : snapshot.gateway,
+                     caption: snapshot.mtu > 0 ? "MTU \(snapshot.mtu)" : nil)
+            StatTile(title: L10n.s("成员 / 转发", "Peers / forwards"),
+                     value: "\(snapshot.peers.count) / \(activeApps)",
+                     caption: L10n.s("同网段节点 / 已启用转发", "peers / enabled forwards"),
+                     tint: activeApps > 0 ? Theme.accentSoft : .white)
+        }
+    }
+
+    // MARK: - Members
+
+    private var members: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionHeader(title: L10n.s("网络成员", "Members"),
+                          trailing: "\(snapshot.peers.count)")
+
+            VStack(spacing: 0) {
+                ForEach(Array(snapshot.peers.enumerated()), id: \.element.id) { index, peer in
+                    HStack(alignment: .top, spacing: 12) {
+                        Circle()
+                            .fill(Theme.accentSoft.opacity(0.18))
+                            .frame(width: 30, height: 30)
+                            .overlay(
+                                Image(systemName: "desktopcomputer")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(Theme.accentSoft)
+                            )
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(peer.name)
+                                .font(.system(size: 14, weight: .semibold))
+                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                MonoChip(text: peer.ip)
+                                ForEach(peer.resources.prefix(2), id: \.self) { resource in
+                                    Text(resource)
+                                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(Theme.relay)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 3)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 5)
+                                                .fill(Theme.relay.opacity(0.14))
+                                        )
+                                }
+                                if peer.resources.count > 2 {
+                                    Text("+\(peer.resources.count - 2)")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.white.opacity(0.4))
+                                }
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.vertical, 11)
+
+                    if index < snapshot.peers.count - 1 {
+                        Divider().overlay(Color.white.opacity(0.06))
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .glassCard(padding: 0, radius: 18)
+        }
+    }
+
+    // MARK: - Forwards summary
+
+    private var forwardsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(L10n.s("端口转发", "Port forwards"))
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Text("\(model.apps.count)")
+                    .font(Theme.monoFont)
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+            if model.apps.isEmpty {
+                Text(L10n.s("还没有转发规则。到「应用」页新建，把远端机器的 SSH、RDP、HTTP 映射到本机 127.0.0.1 端口。",
+                            "No rules yet. Create one in Apps to map a remote SSH/RDP/HTTP service onto a local port."))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(model.apps.prefix(8)) { app in
+                            HStack(spacing: 6) {
+                                ProtocolBadge(name: app.protocolName)
+                                Text(":\(app.srcPort)")
+                                    .font(Theme.monoFont)
+                                    .foregroundStyle(.white.opacity(0.8))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9)
+                                    .fill(Color.white.opacity(0.05))
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        .glassCard(padding: 16)
+    }
+
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "info.circle")
+                Text(L10n.s("iOS 只在虚拟网段内转发", "iOS routes only inside the virtual subnet"))
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .foregroundStyle(.white.opacity(0.7))
+
+            Text(L10n.s("本客户端采用分流式 VPN：只把 SDWAN 网段与各节点声明的内网网段导入隧道，其余流量仍走蜂窝/Wi-Fi，因此不会拖慢日常上网，也更省电。",
+                        "This client uses split tunnelling: only the SDWAN subnet and the LAN subnets advertised by peers enter the tunnel. Everything else keeps using Wi-Fi/cellular."))
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.4))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .glassCard(padding: 14)
+    }
+
+    private func hint(_ title: String, _ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Theme.relay)
+            Text(message)
+                .font(.system(size: 12))
+                .foregroundStyle(.white.opacity(0.5))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard(padding: 14)
+    }
+}

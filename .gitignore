@@ -1,0 +1,34 @@
+# macOS / Xcode
+build/
+DerivedData/
+*.xcarchive
+*.ipa
+*.dSYM.zip
+*.dSYM
+ios/OpenP2P.xcodeproj/
+ios/Frameworks/
+ios/*.xcworkspace/
+xcuserdata/
+*.xcuserstate
+
+# Go
+gosrc/openp2p
+gosrc/openp2p.exe
+*.test
+*.out
+
+# Python
+__pycache__/
+*.pyc
+
+# Editors
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Local secrets
+*.p12
+*.mobileprovision
+*.keychain-db
+.env

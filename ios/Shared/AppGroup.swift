@@ -1,0 +1,93 @@
+import Foundation
+import os
+
+/// App Group plumbing shared by the SwiftUI app and the tunnel extension.
+///
+/// Layout inside the group container:
+///
+///     profiles.json                     active + saved profiles (app writes)
+///     active-profile                    UUID of the profile in use
+///     status/<profileID>.json           status snapshot written by extension
+///     commands/<profileID>.json         queued commands for a stopped tunnel
+///     <profileID>/config.json           the Go core's own config (truth for apps)
+///     <profileID>/log/openp2p.log       core log
+enum AppGroup {
+    /// Must match the App Group capability on both targets.
+    static let identifier = "group.cn.openp2p.ios"
+    static let tunnelBundleIdentifier = "cn.openp2p.ios.tunnel"
+
+    static var container: URL {
+        guard let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: identifier) else {
+            // Falling back to Documents keeps unit tests and previews usable;
+            // a real build always resolves the container.
+            return URL(fileURLWithPath: NSTemporaryDirectory())
+        }
+        return url
+    }
+
+    static func profileDirectory(_ profileID: UUID) -> URL {
+        let dir = container.appendingPathComponent(profileID.uuidString, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func statusURL(_ profileID: UUID) -> URL {
+        let dir = container.appendingPathComponent("status", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("\(profileID.uuidString).json")
+    }
+
+    static func commandsURL(_ profileID: UUID) -> URL {
+        let dir = container.appendingPathComponent("commands", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("\(profileID.uuidString).json")
+    }
+
+    static var activeProfileURL: URL { container.appendingPathComponent("active-profile") }
+
+    static func write<T: Encodable>(_ value: T, to url: URL) {
+        do {
+            let data = try JSONEncoder().encode(value)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            Log.app.error("write \(url.lastPathComponent) failed: \(error.localizedDescription)")
+        }
+    }
+
+    static func read<T: Decodable>(_ type: T.Type, from url: URL) -> T? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+
+    static func remove(_ url: URL) {
+        try? FileManager.default.removeItem(at: url)
+    }
+}
+
+/// Small logging shim so the app and the extension share one prefix format.
+enum Log {
+    static let app = Logger(subsystem: "cn.openp2p.ios", category: "app")
+    static let tunnel = Logger(subsystem: "cn.openp2p.ios", category: "tunnel")
+}
+
+/// A command queued for the extension while the tunnel is stopped.
+struct QueuedCommand: Codable {
+    var action: String            // addApp | deleteApp | setEnabled | setStatus
+    var payload: [String: String] // flat string payload keeps the queue trivial
+}
+
+enum CommandQueue {
+    static func load(_ profileID: UUID) -> [QueuedCommand] {
+        AppGroup.read([QueuedCommand].self, from: AppGroup.commandsURL(profileID)) ?? []
+    }
+
+    static func append(_ command: QueuedCommand, profileID: UUID) {
+        var all = load(profileID)
+        all.append(command)
+        AppGroup.write(all, to: AppGroup.commandsURL(profileID))
+    }
+
+    static func clear(_ profileID: UUID) {
+        AppGroup.remove(AppGroup.commandsURL(profileID))
+    }
+}

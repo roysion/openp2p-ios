@@ -1,0 +1,191 @@
+# OpenP2P for iOS
+
+把 iPhone / iPad 作为一台节点接入 [openp2p](https://github.com/openp2p-cn/openp2p) 私有 P2P 网络的
+iOS 客户端。功能对齐桌面端与 Android 端：**SDWAN 组网（VPN 模式）**、**P2PApp 端口转发**、
+**节点与应用管理**、**状态与日志诊断**。
+
+[English summary ↓](#english)
+
+> 这是 openp2p 的**非官方** iOS 前端。核心网络逻辑复用上游 Go 实现（MIT），
+> iOS 端新增的是 Network Extension 数据面、分流路由、以及 SwiftUI 界面。
+
+---
+
+## 1. 它做了什么
+
+| 能力 | 说明 |
+| --- | --- |
+| SDWAN 组网 | 设备拿到 SDWAN 虚拟 IP，可直接访问其它节点的虚拟 IP，以及节点声明的内网网段（如 `192.168.24.0/22`） |
+| 分流式 VPN | 只把虚拟网段 + 各节点 resource 路由进隧道，其余流量继续走 Wi-Fi/蜂窝，不拖慢日常上网 |
+| P2PApp 端口转发 | 在 iOS 本地监听 `127.0.0.1:<端口>`，把对端节点的 SSH / RDP / HTTP / VNC 映射到手机上，任何 App（浏览器、SSH 客户端）都能直连 |
+| 应用管理 | 增删改转发规则、启停、编辑目标地址、白名单、强制中转 |
+| 状态显示 | 虚拟 IP、网关、MTU、NAT 类型、同网段成员、每条转发的链路类型（直连 / 打洞 / 中转）与状态 |
+| 多配置 | 多个 token / 多套节点名，一键切换（例如公司网络与家里网络） |
+| 诊断 | 客户端日志按级别着色、可分享导出；一键查看核心版本、NAT 类型、公网 IP |
+
+与官方客户端的差异只有一个：iOS 上所有网络扩展逻辑跑在 `NEPacketTunnelProvider` 里，
+而不是独立进程；协议、鉴权、打洞、转发行为完全一致。
+
+## 2. 界面
+
+- 深色玻璃卡片风格，状态胶囊（绿=在线，黄=中转，灰=离线）
+- 首页一屏给出：连接开关、虚拟 IP、NAT 类型、网关/MTU、成员列表、转发概览
+- 应用页原生滑动操作（启用/停用、删除），点按进入编辑
+- 日志页等宽字体 + 级别着色 + 一键分享
+- 中英双语（设置里切换）
+
+图标与界面配色由 `scripts/make_icon.py` 统一生成，可复现。
+
+## 3. 架构
+
+```
+┌─────────────────────────── iPhone ───────────────────────────┐
+│  OpenP2P.app (SwiftUI)                                       │
+│    ├─ AppModel / ProfileStore / TunnelController             │
+│    └─ NETunnelProviderManager ──start──▶ ┌──────────────────┐ │
+│                                          │ OpenP2PTunnel    │ │
+│  App Group: profiles.json / status.json  │ (Network Ext.)   │ │
+│  <profileID>/config.json  ◀──共享目录──▶ │  PacketTunnel    │ │
+│  <profileID>/log/openp2p.log             │  Provider        │ │
+│                                          │   ├─ GoBridge    │ │
+│                                          │   ├─ Go core     │ │
+│                                          │   │  (gomobile)  │ │
+│                                          │   └─ packetFlow  │ │
+│                                          └──────────────────┘ │
+└──────────────────────────────────────────────────────────────┘
+```
+
+数据面：
+
+```
+App 的流量 → 系统 utun(分流路由) → NEPacketTunnelFlow.readPackets
+           → Iosapi.writePacket → Go core → openp2p 隧道(UDP/TCP/QUIC)
+                                           → 对端节点
+
+反向：对端 → Go core → Iosapi.readPacket → packetFlow.writePackets → 系统
+```
+
+关键实现点（都在 `gosrc/core` 里，上游代码只加了文件、没改协议）：
+
+| 文件 | 作用 |
+| --- | --- |
+| `core/optun_ios.go` | `go:build ios`，用两个 channel 代替 utun 设备读写；`setTunAddr/addRoute` 变 no-op（路由由扩展交给系统） |
+| `core/ios_support.go` | iOS 宿主桥：`IOSRun/IOSStop/IOSStatusJSON/IOSAppsJSON/IOSAddApp/...`，JSON in/out |
+| `core/optun_darwin.go` | 加了 `darwin && !ios` 约束，避免 macOS 的 `ifconfig` 逻辑编进 iOS |
+| `core/sdwan.go` | SDWAN 配置推送改为 `isAndroid() \|\| isIOS()` |
+| `core/common.go` | 新增 `isIOS()` / `isMobile()` |
+| `iosapi/` | gomobile 绑定层，只暴露 3 个函数：`Call` / `ReadPacket` / `WritePacket` |
+
+`iosapi` 刻意收窄成 3 个选择器：gomobile 生成的 Objective-C 名字在 iOS 编译前无法被
+Swift 校验，接口越少越不容易漂移。`ios/OpenP2P/Tunnel/GoBridge.swift` 是唯一适配点。
+
+## 4. 构建
+
+### 4.1 用 GitHub Actions（无需 Mac）
+
+推送到 `main` 或手动 `workflow_dispatch` 即可。`macos-14` runner 自带 Xcode 15，流程：
+
+1. 安装 Go 1.20.14 + gomobile（固定版本）+ xcodegen
+2. `gomobile bind -target=ios` 生成 `OpenP2PGo.xcframework`
+3. `xcodegen generate` → `xcodebuild`（模拟器 + 真机未签名归档）
+4. 产物：`OpenP2P-unsigned.ipa`、`OpenP2P.xcarchive`、`OpenP2PGo.xcframework`
+
+未签名 ipa 需要用你自己的证书重签后才能装（AltStore / Sideloadly / Apple Configurator）。
+
+**签名安装（可选）**：在仓库 Secrets 里配置
+`BUILD_CERTIFICATE_BASE64`、`P12_PASSWORD`、`KEYCHAIN_PASSWORD`、`PROVISIONING_PROFILE_BASE64`、`TEAM_ID`，
+`Signed ipa` 任务就会出一个可直接安装的 `OpenP2P-signed.ipa`。
+
+### 4.2 本机 macOS 构建
+
+```bash
+# 依赖：Xcode 15+、Go 1.20.x、xcodegen
+brew install xcodegen
+./scripts/build-go.sh release      # 生成 ios/Frameworks/OpenP2PGo.xcframework
+./scripts/build-ios.sh             # 生成未签名 ipa
+./scripts/build-ios.sh simulator   # 只在模拟器里跑界面
+```
+
+### 4.3 Go 核心自检（任意平台，含 Windows）
+
+```powershell
+./scripts/go-check.ps1      # Windows
+./scripts/go-check.sh       # macOS / Linux
+```
+
+会分别以 `windows` / `darwin` / `ios` 三种目标编译核心并跑 `go vet`，确认 iOS 补丁没有破坏其它平台。
+
+> 网络提示（中国大陆）：`gosrc/go.mod` 依赖较多，建议设置
+> `GOPROXY=https://goproxy.cn,direct`、`GOSUMDB=sum.golang.google.cn`。
+
+## 5. 安装与使用
+
+1. **必须有 Apple 开发者账号（付费）+ 真机**。Network Extension（`packet-tunnel-provider`）
+   权限在免费 Apple ID 下不可用，模拟器也不支持隧道扩展。
+2. 在 Xcode 里把 `DEVELOPMENT_TEAM` 改成你的 Team（或 `xcodebuild DEVELOPMENT_TEAM=XXXX`），
+   两个 target 的 Bundle ID 改成你自己的（`cn.openp2p.ios` / `cn.openp2p.ios.tunnel`），
+   App Group 同步改成 `group.<你的前缀>.openp2p`（改三处：两个 entitlements + `AppGroup.swift`）。
+3. 打开 App → 粘贴 [console.openp2p.cn](https://console.openp2p.cn) 「我的」页面里的 Token →
+   填节点名（≥8 字符，账号内唯一）→ 保存。
+4. 点「开启连接」，系统会弹一次 VPN 配置授权，允许即可。
+5. **组网**：到控制台的「网络」里把本设备加入一个 SDWAN 网络，首页就会出现虚拟 IP 与成员列表，
+   之后可以直接 `http://10.2.3.x` 访问同网段设备，或访问节点声明的内网网段。
+6. **端口转发**：在「应用」页新建规则，例如对端 `Office-PC` 的 `3389` 映射到本机 `23389`，
+   然后在 iPhone 的远程桌面 App 里连 `127.0.0.1:23389`。
+
+## 6. 已知限制（如实说明）
+
+- **必须付费开发者账号**：Network Extension 权限无法用免费账号签名，这不是代码能绕过的事。
+- **未签名 ipa 不能直接装**：需要重签；签名后 entitlements 必须包含
+  `packet-tunnel-provider` 与 App Group。
+- **IPv6 未配置**：隧道当前只下发 IPv4 地址与路由；IPv6 报文会被透传但不会为设备分配 IPv6 地址。
+  上游核心支持 IPv6 打洞，iOS 侧的 IPv6 寻址在 Roadmap 里。
+- **扩展内存有限**：iOS 会给 Network Extension 约 50MB 内存预算，大流量长连接建议
+  在需要时再开隧道（不做常驻）。
+- **Token 存储**：当前保存在 App Group 容器的 `profiles.json`（沙盒内，未加密）。
+  Roadmap：迁移到 Keychain + Face ID 解锁。
+- **P2PApp 监听地址**：iOS 扩展里监听 `0.0.0.0` 没有意义（其它设备访问不到手机的回环），
+  所以默认只绑 `127.0.0.1`，即"本机自用"模式；如需局域网内其它设备访问，用 SDWAN 虚拟 IP 直连更合理。
+- **控制台改动延迟**：控制台对 P2PApp 的增删改通过 push 下发，客户端下一次上报周期内生效。
+
+## 7. 目录
+
+```
+gosrc/                    openp2p 核心 fork（含 iOS 补丁）+ iosapi 绑定层
+ios/
+  project.yml             XcodeGen 工程定义（两个 target）
+  OpenP2P/App/            SwiftUI 界面（L10n / Theme / AppModel / Views）
+  OpenP2P/Tunnel/         NEPacketTunnelProvider、GoBridge、路由计算
+  OpenP2P/Shared/         两端共享的模型、App Group 存储、命令队列
+  OpenP2P/Resources/      Asset Catalog（图标由脚本生成）
+scripts/                  build-go.sh / build-ios.sh / go-check.* / make_icon.py
+.github/workflows/ios.yml CI：Go 自检 → gomobile → xcodebuild → ipa
+docs/ARCHITECTURE.md      协议与数据流细节
+```
+
+## 8. 许可与致谢
+
+- 本仓库代码：MIT（见 `LICENSE`）。
+- `gosrc/` 派生自 [openp2p-cn/openp2p](https://github.com/openp2p-cn/openp2p)（MIT），
+  保留原作者版权声明；iOS 相关改动见 `docs/ARCHITECTURE.md` 的补丁清单。
+- 图标与配色为原创，脚本可复现。
+
+---
+
+## English
+
+An **unofficial** iOS client that joins an [openp2p](https://github.com/openp2p-cn/openp2p)
+private P2P network as a real node. The Go core is reused unchanged; the iOS work is the
+`NEPacketTunnelProvider` data path, split-tunnel routing and a SwiftUI UI.
+
+- **SDWAN**: the device gets a virtual IP and reaches peers plus their advertised LAN subnets.
+- **Split tunnel**: only the virtual subnet and peer resources are routed into the tunnel.
+- **P2PApp**: local `127.0.0.1:<port>` listeners forward to a peer's service.
+- **Management**: add/edit/enable/delete forwards, whitelist, force-relay.
+- **Diagnostics**: link mode per forward (direct / punch / relay), NAT type, shareable logs.
+- **Profiles**: multiple tokens, switch in one tap.
+
+Build with GitHub Actions (`macos-14`, no Mac required) or locally via
+`scripts/build-go.sh` + `scripts/build-ios.sh`. Installing the VPN extension requires a **paid
+Apple Developer account** — the Network Extension entitlement is not available to free Apple IDs,
+and the simulator cannot run packet tunnels. Known limitations are listed in section 6.

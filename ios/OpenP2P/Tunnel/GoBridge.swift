@@ -1,0 +1,185 @@
+import Foundation
+import OpenP2PGo
+
+/// The single adapter between Swift and the gomobile-bound Go framework.
+///
+/// The framework exposes exactly three functions (see `gosrc/iosapi`):
+///
+///     Iosapi.call(_ request: String) -> String
+///     Iosapi.readPacket(_ timeoutMs: Int) -> Data
+///     Iosapi.writePacket(_ data: Data) -> Bool
+///
+/// If a future gomobile release renames a selector, this file is the only
+/// place that needs to change.
+final class GoBridge {
+    static let shared = GoBridge()
+
+    private let control = DispatchQueue(label: "cn.openp2p.ios.gobridge.control")
+    private let packets = DispatchQueue(label: "cn.openp2p.ios.gobridge.packets")
+    private(set) var lastError: String?
+    private var didStart = false
+
+    private init() {}
+
+    var isRunning: Bool { didStart }
+
+    // MARK: - Lifecycle
+
+    func start(config: TunnelConfig) throws {
+        guard !didStart else { return }
+        let args: [String: Any] = [
+            "baseDir": config.baseDir,
+            "token": config.token,
+            "shareBandwidth": config.shareBandwidth,
+            "logLevel": config.logLevel,
+        ]
+        guard callVoid("run", args) else {
+            throw NSError(domain: "openp2p", code: 10,
+                          userInfo: [NSLocalizedDescriptionKey: lastError ?? "core start failed"])
+        }
+        didStart = true
+        Log.tunnel.info("go core started for profile \(config.profileID.uuidString, privacy: .public)")
+    }
+
+    func stop() {
+        guard didStart else { return }
+        _ = callVoid("stop")
+        didStart = false
+        Log.tunnel.info("go core stopped")
+    }
+
+    // MARK: - Snapshots
+
+    func state() -> (running: Bool, online: Bool, error: String) {
+        guard let object = call("state") as? [String: Any] else {
+            return (false, false, lastError ?? "state unavailable")
+        }
+        return (object["running"] as? Bool ?? false,
+                object["online"] as? Bool ?? false,
+                object["error"] as? String ?? "")
+    }
+
+    func status() -> StatusSnapshot {
+        decode(StatusSnapshot.self, from: call("status")) ?? .empty
+    }
+
+    func apps() -> [ForwardRuntime] {
+        decode([ForwardRuntime].self, from: call("apps")) ?? []
+    }
+
+    // MARK: - Port forwards
+
+    func addApp(_ app: ForwardApp) throws {
+        guard let data = try? JSONEncoder().encode(app),
+              let json = String(data: data, encoding: .utf8) else {
+            throw NSError(domain: "openp2p", code: 11,
+                          userInfo: [NSLocalizedDescriptionKey: "app encode failed"])
+        }
+        guard callVoid("addApp", ["app": json]) else {
+            throw NSError(domain: "openp2p", code: 12,
+                          userInfo: [NSLocalizedDescriptionKey: lastError ?? "add app failed"])
+        }
+    }
+
+    func deleteApp(protocolName: String, srcPort: Int) {
+        _ = callVoid("deleteApp", ["protocol": protocolName, "srcPort": srcPort])
+    }
+
+    func setEnabled(protocolName: String, srcPort: Int, enabled: Bool) {
+        _ = callVoid("setEnabled", ["protocol": protocolName,
+                                    "srcPort": srcPort,
+                                    "enabled": enabled])
+    }
+
+    // MARK: - Settings
+
+    func setNodeName(_ name: String) throws {
+        guard callVoid("setNodeName", ["name": name]) else {
+            throw NSError(domain: "openp2p", code: 13,
+                          userInfo: [NSLocalizedDescriptionKey: lastError ?? "rename failed"])
+        }
+    }
+
+    func setShareBandwidth(_ mbps: Int) throws {
+        guard callVoid("setShareBandwidth", ["mbps": mbps]) else {
+            throw NSError(domain: "openp2p", code: 14,
+                          userInfo: [NSLocalizedDescriptionKey: lastError ?? "bandwidth update failed"])
+        }
+    }
+
+    func setServer(host: String, port: Int) throws {
+        guard callVoid("setServer", ["host": host, "port": port]) else {
+            throw NSError(domain: "openp2p", code: 15,
+                          userInfo: [NSLocalizedDescriptionKey: lastError ?? "server update failed"])
+        }
+    }
+
+    func version() -> String {
+        (call("version") as? String) ?? ""
+    }
+
+    func logTail(maxBytes: Int = 96 * 1024) -> String {
+        (call("log", ["maxBytes": maxBytes]) as? String) ?? ""
+    }
+
+    // MARK: - Tunnel data path
+
+    /// Blocks up to `timeoutMs` for the SDWAN membership push.
+    /// Empty string means "nothing yet, call again".
+    func waitSDWANConfig(timeoutMs: Int) -> String {
+        (call("sdwanConfig", ["timeoutMs": timeoutMs]) as? String) ?? ""
+    }
+
+    /// One IP packet the core wants written into the tunnel. Blocks up to the
+    /// timeout; nil on timeout so the pump can check for shutdown.
+    func readPacket(timeoutMs: Int) -> Data? {
+        let data = Iosapi.readPacket(timeoutMs)
+        return data.isEmpty ? nil : data
+    }
+
+    /// Hand one packet read from the tunnel to the core.
+    func writePacket(_ data: Data) -> Bool {
+        Iosapi.writePacket(data)
+    }
+
+    func runOnPacketQueue(_ block: @escaping () -> Void) {
+        packets.async(execute: block)
+    }
+
+    func runOnControlQueue(_ block: @escaping () -> Void) {
+        control.async(execute: block)
+    }
+
+    // MARK: - JSON envelope
+
+    /// Returns the `result` payload of a successful command, or nil on error.
+    private func call(_ op: String, _ args: [String: Any] = [:]) -> Any? {
+        let request: [String: Any] = ["op": op, "args": args]
+        guard let data = try? JSONSerialization.data(withJSONObject: request) else {
+            lastError = "request encode failed"
+            return nil
+        }
+        let raw = Iosapi.call(String(decoding: data, as: UTF8.self))
+        guard let replyData = raw.data(using: .utf8),
+              let reply = try? JSONSerialization.jsonObject(with: replyData) as? [String: Any] else {
+            lastError = "bad reply: \(raw)"
+            return nil
+        }
+        guard reply["ok"] as? Bool == true else {
+            lastError = reply["error"] as? String ?? "unknown error"
+            return nil
+        }
+        lastError = nil
+        return reply["result"]
+    }
+
+    private func callVoid(_ op: String, _ args: [String: Any] = [:]) -> Bool {
+        call(op, args) != nil
+    }
+
+    private func decode<T: Decodable>(_ type: T.Type, from object: Any?) -> T? {
+        guard let object else { return nil }
+        guard let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+}

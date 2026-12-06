@@ -1,0 +1,15 @@
+# Normalise line endings: shell/Go/YAML always LF, plist/Swift LF as well.
+* text=auto eol=lf
+
+*.sh          text eol=lf
+*.go          text eol=lf
+*.yml         text eol=lf
+*.yaml        text eol=lf
+*.swift       text eol=lf
+*.plist       text eol=lf
+*.entitlements text eol=lf
+*.md          text eol=lf
+
+*.png         binary
+*.ipa         binary
+*.xcframework binary
