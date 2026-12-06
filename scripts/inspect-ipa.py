@@ -89,7 +89,9 @@ def main() -> int:
             if len(parts) > 3 and parts[3].endswith(".appex")
         })
         if not appexes:
-            bad.append("没有 PlugIns/*.appex —— 这个包里根本没有隧道扩展，App 无法创建 VPN 配置")
+            # A forward-only build legitimately ships without the extension.
+            warn.append("没有 PlugIns/*.appex：仅转发模式（App 内跑核心，签名只需一份描述文件）；"
+                        "VPN 模式会不可用")
         for appex in appexes:
             appex_dir = f"{app_dir}/PlugIns/{appex}"
             info = read_plist(zf, f"{appex_dir}/Info.plist")
