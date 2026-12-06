@@ -180,16 +180,118 @@ def bootstrap_empty_repo(token: str, owner: str, repo: str, branch: str) -> None
             raise
 
 
+def local_has_commit(sha: str) -> bool:
+    try:
+        subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=REPO_ROOT,
+                       capture_output=True, check=True)
+        return True
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return False
+
+
+def marker_path() -> Path:
+    return REPO_ROOT / ".git" / "openp2p-last-published"
+
+
+def read_marker() -> str | None:
+    path = marker_path()
+    if not path.is_file():
+        return None
+    value = path.read_text(encoding="utf-8").strip()
+    return value if value and local_has_commit(value) else None
+
+
+def write_marker(sha: str) -> None:
+    try:
+        marker_path().write_text(sha, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def local_head() -> str:
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT,
+                          capture_output=True, check=True, text=True).stdout.strip()
+
+
+def changed_paths(since: str) -> tuple[list[str], list[str]]:
+    """(paths to upload, paths to delete) between `since` and HEAD."""
+    out = subprocess.run(["git", "diff", "--name-status", since, "HEAD"], cwd=REPO_ROOT,
+                         capture_output=True, check=True, text=True).stdout
+    upload: list[str] = []
+    delete: list[str] = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        status, paths = parts[0], parts[1:]
+        if status.startswith(("R", "C")) and len(paths) == 2:
+            delete.append(paths[0])
+            upload.append(paths[1])
+        elif status == "D":
+            delete.append(paths[0])
+        else:
+            upload.append(paths[-1])
+    return upload, delete
+
+
+def push_incremental(token: str, owner: str, repo: str, branch: str, head_sha: str, message: str) -> str | None:
+    """Rebuild only the changed part of the tree on top of the remote head.
+
+    The remote head commit is usually not present locally (it was created through
+    this API), so the diff base comes from a marker file recording the last local
+    commit we published. That keeps request counts tiny on a flaky link without
+    requiring a fetch from github.com.
+    """
+    base = read_marker()
+    if not base:
+        return None
+    upload, delete = changed_paths(base)
+    if not upload and not delete:
+        print("nothing to publish: working tree matches the last published state")
+        return head_sha
+
+    print(f"incremental publish: {len(upload)} changed, {len(delete)} deleted")
+    head_commit = request("GET", f"/repos/{owner}/{repo}/git/commits/{head_sha}", token)
+
+    entries = []
+    for relative in upload:
+        path = REPO_ROOT / relative
+        if not path.is_file():
+            continue
+        entries.append(make_blob(token, owner, repo, path))
+    for relative in delete:
+        entries.append({"path": relative, "mode": "100644", "type": "blob", "sha": None})
+
+    tree = request("POST", f"/repos/{owner}/{repo}/git/trees", token,
+                   {"base_tree": head_commit["tree"]["sha"], "tree": entries})
+    commit = request("POST", f"/repos/{owner}/{repo}/git/commits", token,
+                     {"message": message, "tree": tree["sha"], "parents": [head_sha]})
+    request("PATCH", f"/repos/{owner}/{repo}/git/refs/heads/{branch}", token,
+            {"sha": commit["sha"], "force": False})
+    write_marker(local_head())
+    print(f"pushed {len(entries)} tree entries as {commit['sha'][:8]}")
+    return commit["sha"]
+
+
 def push_tree(token: str, owner: str, repo: str, branch: str, message: str) -> str:
     files = tracked_files()
     if not files:
         raise SystemExit("no files to publish")
 
     parent = remote_head(token, owner, repo, branch)
-    if parent is None and remote_head(token, owner, repo, branch) is None:
-        # Nothing on this branch yet.
+    if parent is None:
         bootstrap_empty_repo(token, owner, repo, branch)
         parent = remote_head(token, owner, repo, branch)
+
+    # Prefer the incremental path: fewer requests survives a flaky link and
+    # avoids GitHub's secondary rate limit.
+    if parent:
+        try:
+            result = push_incremental(token, owner, repo, branch, parent, message)
+            if result:
+                return result
+        except RuntimeError as exc:
+            print(f"incremental publish failed ({exc}); falling back to a full tree")
 
     print(f"uploading {len(files)} blobs …")
     entries = []
@@ -229,6 +331,7 @@ def push_tree(token: str, owner: str, repo: str, branch: str, message: str) -> s
                 {"ref": f"refs/heads/{branch}", "sha": commit["sha"]})
 
     print(f"pushed {len(entries)} files as {commit['sha'][:8]} to {branch}")
+    write_marker(local_head())
     return commit["sha"]
 
 

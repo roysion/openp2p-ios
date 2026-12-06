@@ -1,5 +1,7 @@
 # OpenP2P for iOS
 
+[![ios](https://github.com/roysion/openp2p-ios/actions/workflows/ios.yml/badge.svg)](https://github.com/roysion/openp2p-ios/actions/workflows/ios.yml)
+
 把 iPhone / iPad 作为一台节点接入 [openp2p](https://github.com/openp2p-cn/openp2p) 私有 P2P 网络的
 iOS 客户端。功能对齐桌面端与 Android 端：**SDWAN 组网（VPN 模式）**、**P2PApp 端口转发**、
 **节点与应用管理**、**状态与日志诊断**。
