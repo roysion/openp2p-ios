@@ -86,6 +86,43 @@ NEVPNErrorDomain error 1
 > With a single profile the extension cannot be signed and the app fails at
 > runtime with `NEVPNErrorDomain error 1`.
 
+## 实证：Xcode 自己的报错（不是我们的说法）
+
+把一个只覆盖主 App 的 profile 同时指给扩展，xcodebuild 在归档阶段直接拒绝：
+
+```
+error: Provisioning profile "AI1WO5CNMZFCZCU6UB8T3P7S" has app ID
+"app.meerkat3848.sunstone3531", which does not match the bundle ID
+"app.meerkat3848.sunstone3531.tunnel".
+(in target 'OpenP2PTunnel' from project 'OpenP2P')
+```
+
+同一份配置换成 `.tunnel` 的 profile 后，整条流水线一次通过
+（见 [README §5](../README.md) 的签名说明）。Apple DTS 的回答也是同一个意思：
+
+> An app extension has a different bundle ID than its containing app, and hence a
+> different App ID. **Each unique App ID needs a profile to authorise it to run.**
+> — Quinn “The Eskimo!”, Apple Developer Technical Support
+> （[Forums thread 750309](https://developer.apple.com/forums/thread/750309)）
+
+## 附：p12 也有兼容陷阱
+
+部分卖家发来的 `.p12` 用较新的 PKCS#12 参数（PBES2 + AES-256、MAC salt 16 字节）。
+Windows 的签名工具能读，但 **macOS 的 `security import` 会报**
+`SecKeychainItemImport: Unable to decode the provided data`。
+
+解决办法是重导出一份兼容格式（3DES / SHA1）：
+
+```powershell
+certutil -user -f -p <密码> -importPFX My <原文件>.p12
+$tp = (Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -like '*<TeamID>*' })[0].Thumbprint
+certutil -user -f -p <密码> -exportPFX -privatekey $tp <新文件>.p12
+certutil -user -delstore My $tp      # 用完从用户库里删掉
+```
+
+CI 里已经验证：转换后 `security import` 成功、`find-identity` 能列出
+`iPhone Distribution: … (TEAMID)`，签名冒烟测试通过。
+
 ## 常见误解（可以逐条回）
 
 | 商家的说法 | 实际情况 |
