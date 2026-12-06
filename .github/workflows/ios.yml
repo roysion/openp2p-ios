@@ -44,7 +44,7 @@ jobs:
 
   ios-build:
     name: iOS app + tunnel (unsigned)
-    runs-on: macos-14
+    runs-on: macos-15
     needs: go-core
     timeout-minutes: 45
     steps:
@@ -94,7 +94,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             build
 
-      - name: Archive (unsigned, device)
+      - name: Build (unsigned, device)
         run: |
           set -o pipefail
           xcodebuild \
@@ -103,28 +103,29 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
-            -derivedDataPath build/DerivedData \
-            -archivePath build/OpenP2P.xcarchive \
+            -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            archive
+            DEVELOPMENT_TEAM="" \
+            build
 
       - name: Package unsigned ipa
         run: |
           set -euo pipefail
-          APP=$(find build/OpenP2P.xcarchive -name 'OpenP2P.app' -maxdepth 4 | head -n1)
-          echo "app: $APP"
-          mkdir -p build/Payload
-          cp -R "$APP" build/Payload/
-          (cd build && zip -qry OpenP2P-unsigned.ipa Payload)
+          APP="build/Build/Products/Release-iphoneos/OpenP2P.app"
+          ls -la build/Build/Products/Release-iphoneos/ || true
+          test -d "$APP"
+          rm -rf out && mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out && zip -qry OpenP2P-unsigned.ipa Payload
+          ls -lh OpenP2P-unsigned.ipa
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: openp2p-ios-unsigned
           path: |
-            build/OpenP2P-unsigned.ipa
-            build/OpenP2P.xcarchive
+            out/OpenP2P-unsigned.ipa
             ios/Frameworks/OpenP2PGo.xcframework
           retention-days: 14
