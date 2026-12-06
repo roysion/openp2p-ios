@@ -166,7 +166,7 @@ CI 用命令行覆盖，**不需要改代码**：
 `KEYCHAIN_PASSWORD`、`PROVISIONING_PROFILE_BASE64`、`TUNNEL_PROVISIONING_PROFILE_BASE64`、`TEAM_ID`；
 Bundle ID / App Group 可用 workflow 输入或仓库 Variables（`APP_BUNDLE_ID`、`EXT_BUNDLE_ID`、`APP_GROUP_ID`）指定。
 
-**为什么必须两份描述文件**：iOS 的 VPN 必须由独立的 appex（`NEPacketTunnelProvider`）承载，
+**为什么必须两份描述文件**（[完整说明，可直接转给商家](docs/WHY-TWO-PROFILES.md)）：iOS 的 VPN 必须由独立的 appex（`NEPacketTunnelProvider`）承载，
 appex 的 Bundle ID 必须以宿主 App 的 ID 为前缀，而**一个 ad-hoc / 显式 App ID 的描述文件只匹配一个
 Bundle ID**。只签宿主 App 的结果是安装后在启动隧道时报 `Failed to start the tunnel`。
 向证书卖家索取时可以直接说：
