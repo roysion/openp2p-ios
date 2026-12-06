@@ -1,4 +1,8 @@
 name: OpenP2P
+configFiles:
+  Debug: Config/Signing.xcconfig
+  Release: Config/Signing.xcconfig
+
 options:
   bundleIdPrefix: cn.openp2p
   deploymentTarget:
@@ -16,8 +20,9 @@ settings:
     CODE_SIGN_STYLE: Automatic
     ENABLE_USER_SCRIPT_SANDBOXING: NO
     SWIFT_STRICT_CONCURRENCY: minimal
-    # Fill with your Team ID (or pass DEVELOPMENT_TEAM to xcodebuild).
-    DEVELOPMENT_TEAM: ""
+    # Team comes from Config/Signing.xcconfig and can be overridden on the
+    # xcodebuild command line (CI does exactly that).
+    DEVELOPMENT_TEAM: $(TEAM_ID)
     MARKETING_VERSION: "1.0.0"
     CURRENT_PROJECT_VERSION: "1"
 
@@ -39,11 +44,13 @@ targets:
         link: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: cn.openp2p.ios
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID)
         INFOPLIST_FILE: OpenP2P/Info.plist
         CODE_SIGN_ENTITLEMENTS: OpenP2P/OpenP2P.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: NO
+        PROVISIONING_PROFILE_SPECIFIER: $(APP_PROFILE)
+        CODE_SIGN_IDENTITY: $(CODE_SIGN_IDENTITY_NAME)
 
   OpenP2PTunnel:
     type: app-extension
@@ -60,11 +67,13 @@ targets:
         link: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: cn.openp2p.ios.tunnel
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).tunnel
         INFOPLIST_FILE: OpenP2P/Tunnel/Info.plist
         CODE_SIGN_ENTITLEMENTS: OpenP2P/Tunnel/Tunnel.entitlements
         GENERATE_INFOPLIST_FILE: NO
         SKIP_INSTALL: YES
+        PROVISIONING_PROFILE_SPECIFIER: $(EXT_PROFILE)
+        CODE_SIGN_IDENTITY: $(CODE_SIGN_IDENTITY_NAME)
 
 schemes:
   OpenP2P:

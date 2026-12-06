@@ -1,0 +1,25 @@
+// Signing and identity configuration.
+//
+// Every value here can be overridden from the command line or from CI without
+// touching the project file:
+//
+//   xcodebuild ... TEAM_ID=75863N8TBJ \
+//                    APP_BUNDLE_ID=com.bFTOT.VX5y \
+//                    EXT_BUNDLE_ID=com.bFTOT.VX5y.tunnel \
+//                    APP_GROUP_ID=group.75863N8TBJ.qlxyr6
+//
+// The defaults below build an unsigned app with the upstream bundle ids.
+// A purchased signing bundle usually pins all four values: the App ID must match
+// the provisioning profile exactly, and the App Group must be one of the groups
+// listed in that profile (a group that is not in the profile makes codesign fail).
+
+TEAM_ID =
+APP_BUNDLE_ID = cn.openp2p.ios
+EXT_BUNDLE_ID = cn.openp2p.ios.tunnel
+APP_GROUP_ID = group.cn.openp2p.ios
+
+# Manual signing needs the profile *name* per target (two profiles: app + appex).
+APP_PROFILE =
+EXT_PROFILE =
+# Any valid code-signing identity; CI overrides it with the imported one.
+CODE_SIGN_IDENTITY_NAME = Apple Development

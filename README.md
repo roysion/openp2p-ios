@@ -150,7 +150,37 @@ python scripts/publish.py --token <PAT> --repo openp2p-ios --visibility public -
 > 网络提示（中国大陆）：`gosrc/go.mod` 依赖较多，建议设置
 > `GOPROXY=https://goproxy.cn,direct`、`GOSUMDB=sum.golang.google.cn`。
 
-## 5. 安装与使用
+## 5. 用自己的证书签名
+
+签名相关的四个值全部走 [ios/Config/Signing.xcconfig](ios/Config/Signing.xcconfig)，
+CI 用命令行覆盖，**不需要改代码**：
+
+| 变量 | 含义 |
+| --- | --- |
+| `TEAM_ID` | 描述文件里的 Team ID |
+| `APP_BUNDLE_ID` | 宿主 App 的 Bundle ID，必须**等于**描述文件的 App ID |
+| `EXT_BUNDLE_ID` | 隧道扩展的 Bundle ID，通常是 `<APP_BUNDLE_ID>.tunnel`，**需要单独一份描述文件** |
+| `APP_GROUP_ID` | 必须是描述文件里列出的 App Group 之一 |
+
+`ios-signed` workflow 的 secrets：`BUILD_CERTIFICATE_BASE64`、`P12_PASSWORD`、
+`KEYCHAIN_PASSWORD`、`PROVISIONING_PROFILE_BASE64`、`TUNNEL_PROVISIONING_PROFILE_BASE64`、`TEAM_ID`；
+Bundle ID / App Group 可用 workflow 输入或仓库 Variables（`APP_BUNDLE_ID`、`EXT_BUNDLE_ID`、`APP_GROUP_ID`）指定。
+
+**为什么必须两份描述文件**：iOS 的 VPN 必须由独立的 appex（`NEPacketTunnelProvider`）承载，
+appex 的 Bundle ID 必须以宿主 App 的 ID 为前缀，而**一个 ad-hoc / 显式 App ID 的描述文件只匹配一个
+Bundle ID**。只签宿主 App 的结果是安装后在启动隧道时报 `Failed to start the tunnel`。
+向证书卖家索取时可以直接说：
+
+> 再开一个描述文件，Bundle ID 为 `<你的 App ID>.tunnel`，绑定同一台设备，并同样勾选 Network Extensions 的 `packet-tunnel-provider` 与同一 App Group。
+
+拿到后先本地核对（不需要 Mac）：
+
+```bash
+python scripts/inspect-profile.py ~/Downloads/xxx.mobileprovision
+# 关注三项：application-identifier、com.apple.developer.networking.networkextension、com.apple.security.application-groups
+```
+
+## 6. 安装与使用
 
 1. **必须有 Apple 开发者账号（付费）+ 真机**。Network Extension（`packet-tunnel-provider`）
    权限在免费 Apple ID 下不可用，模拟器也不支持隧道扩展。
@@ -165,7 +195,7 @@ python scripts/publish.py --token <PAT> --repo openp2p-ios --visibility public -
 6. **端口转发**：在「应用」页新建规则，例如对端 `Office-PC` 的 `3389` 映射到本机 `23389`，
    然后在 iPhone 的远程桌面 App 里连 `127.0.0.1:23389`。
 
-## 6. 已知限制（如实说明）
+## 7. 已知限制（如实说明）
 
 - **必须付费开发者账号**：Network Extension 权限无法用免费账号签名，这不是代码能绕过的事。
 - **未签名 ipa 不能直接装**：需要重签；签名后 entitlements 必须包含
@@ -183,7 +213,7 @@ python scripts/publish.py --token <PAT> --repo openp2p-ios --visibility public -
   所以默认只绑 `127.0.0.1`，即"本机自用"模式；局域网其它设备访问请走 SDWAN 虚拟 IP。
 - **控制台改动延迟**：控制台对 P2PApp 的增删改通过 push 下发，客户端下一次上报周期内生效。
 
-## 7. 目录
+## 8. 目录
 
 ```
 gosrc/                    openp2p 核心 fork（含 iOS 补丁）+ iosapi 绑定层
@@ -198,7 +228,7 @@ scripts/                  build-go.sh / build-ios.sh / go-check.* / make_icon.py
 docs/ARCHITECTURE.md      协议与数据流细节
 ```
 
-## 8. 许可与致谢
+## 9. 许可与致谢
 
 - 本仓库代码：MIT（见 `LICENSE`）。
 - `gosrc/` 派生自 [openp2p-cn/openp2p](https://github.com/openp2p-cn/openp2p)（MIT），
@@ -223,4 +253,4 @@ private P2P network as a real node. The Go core is reused unchanged; the iOS wor
 Build with GitHub Actions (`macos-14`, no Mac required) or locally via
 `scripts/build-go.sh` + `scripts/build-ios.sh`. Installing the VPN extension requires a **paid
 Apple Developer account** — the Network Extension entitlement is not available to free Apple IDs,
-and the simulator cannot run packet tunnels. Known limitations are listed in section 6.
+and the simulator cannot run packet tunnels. Known limitations are listed in section 7.

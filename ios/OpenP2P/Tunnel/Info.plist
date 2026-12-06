@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+		<key>AppGroupIdentifier</key>
+	<string>$(APP_GROUP_ID)</string>
+	<key>TunnelBundleIdentifier</key>
+	<string>$(EXT_BUNDLE_ID)</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_CN</string>
 	<key>CFBundleDisplayName</key>

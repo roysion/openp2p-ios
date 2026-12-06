@@ -12,9 +12,18 @@ import os
 ///     <profileID>/config.json           the Go core's own config (truth for apps)
 ///     <profileID>/log/openp2p.log       core log
 enum AppGroup {
-    /// Must match the App Group capability on both targets.
-    static let identifier = "group.cn.openp2p.ios"
-    static let tunnelBundleIdentifier = "cn.openp2p.ios.tunnel"
+    /// Both values come from the build settings in ios/Config/Signing.xcconfig
+    /// (injected into Info.plist), so a purchased signing bundle only needs a
+    /// rebuild with different APP_GROUP_ID / EXT_BUNDLE_ID -- no code change.
+    static let identifier: String = {
+        Bundle.main.object(forInfoDictionaryKey: "AppGroupIdentifier") as? String
+            ?? "group.cn.openp2p.ios"
+    }()
+
+    static let tunnelBundleIdentifier: String = {
+        Bundle.main.object(forInfoDictionaryKey: "TunnelBundleIdentifier") as? String
+            ?? "cn.openp2p.ios.tunnel"
+    }()
 
     static var container: URL {
         guard let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: identifier) else {
