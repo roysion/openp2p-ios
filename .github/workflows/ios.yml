@@ -34,12 +34,12 @@ jobs:
       - name: Build (darwin, pure Go)
         run: GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./...
 
-      - name: Vet
+      - name: Vet (iOS tags)
         run: GOOS=ios GOARCH=arm64 CGO_ENABLED=0 go vet ./core ./iosapi
 
       - name: gofmt
         run: |
-          out=$(gofmt -l core/ios_support.go core/optun_ios.go iosapi)
+          out=$(gofmt -l core/bandwidth.go core/ios_support.go core/optun_ios.go iosapi)
           if [ -n "$out" ]; then echo "unformatted: $out"; exit 1; fi
 
   ios-build:
@@ -61,7 +61,7 @@ jobs:
           xcodebuild -version
           xcode-select -p
 
-      - name: Install gomobile + xcodegen
+      - name: Install gomobile + gobind + xcodegen
         run: |
           go install golang.org/x/mobile/cmd/gomobile@7c4916698cc93475ebfea76748ee0faba2deb2a5
           go install golang.org/x/mobile/cmd/gobind@7c4916698cc93475ebfea76748ee0faba2deb2a5
@@ -70,6 +70,12 @@ jobs:
 
       - name: Build Go framework
         run: ./scripts/build-go.sh release
+
+      - name: Show generated selectors
+        run: |
+          H=ios/Frameworks/OpenP2PGo.xcframework/ios-arm64/OpenP2PGo.framework/Headers/OpenP2PGo.objc.h
+          ls -la "$(dirname "$H")" || true
+          grep -E '^[-+] \(' "$H" || true
 
       - name: Generate Xcode project
         working-directory: ios
@@ -122,85 +128,3 @@ jobs:
             build/OpenP2P.xcarchive
             ios/Frameworks/OpenP2PGo.xcframework
           retention-days: 14
-
-  signed-build:
-    name: Signed ipa (optional)
-    runs-on: macos-14
-    needs: ios-build
-    if: ${{ secrets.BUILD_CERTIFICATE_BASE64 != '' }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.20.14"
-          cache-dependency-path: gosrc/go.sum
-
-      - name: Install tooling
-        run: |
-          go install golang.org/x/mobile/cmd/gomobile@7c4916698cc93475ebfea76748ee0faba2deb2a5
-          go install golang.org/x/mobile/cmd/gobind@7c4916698cc93475ebfea76748ee0faba2deb2a5
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-          brew install xcodegen
-
-      - name: Import signing certificate
-        env:
-          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
-          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
-          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
-        run: |
-          set -euo pipefail
-          CERT_PATH="$RUNNER_TEMP/build_certificate.p12"
-          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
-          echo -n "$BUILD_CERTIFICATE_BASE64" | base64 --decode -o "$CERT_PATH"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH"
-
-      - name: Install provisioning profile
-        env:
-          PROVISIONING_PROFILE_BASE64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
-        run: |
-          set -euo pipefail
-          PP_PATH="$RUNNER_TEMP/profile.mobileprovision"
-          echo -n "$PROVISIONING_PROFILE_BASE64" | base64 --decode -o "$PP_PATH"
-          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
-          cp "$PP_PATH" ~/Library/MobileDevice/Provisioning\ Profiles/
-
-      - name: Build signed ipa
-        env:
-          TEAM_ID: ${{ secrets.TEAM_ID }}
-        run: |
-          set -euo pipefail
-          ./scripts/build-go.sh release
-          cd ios && xcodegen generate --spec project.yml && cd ..
-          xcodebuild \
-            -project ios/OpenP2P.xcodeproj \
-            -scheme OpenP2P \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build/DerivedData \
-            -archivePath build/OpenP2P.xcarchive \
-            DEVELOPMENT_TEAM="$TEAM_ID" \
-            CODE_SIGN_STYLE=Automatic \
-            -allowProvisioningUpdates \
-            archive
-          APP=$(find build/OpenP2P.xcarchive -name 'OpenP2P.app' -maxdepth 4 | head -n1)
-          mkdir -p build/Payload
-          cp -R "$APP" build/Payload/
-          (cd build && zip -qry OpenP2P-signed.ipa Payload)
-
-      - name: Upload signed ipa
-        uses: actions/upload-artifact@v4
-        with:
-          name: openp2p-ios-signed
-          path: build/OpenP2P-signed.ipa
-          retention-days: 14
-
-      - name: Cleanup keychain
-        if: always()
-        run: security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true

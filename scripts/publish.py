@@ -37,7 +37,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def request(method: str, path: str, token: str, payload=None, *, raw=False,
-            accept="application/vnd.github+json"):
+            accept="application/vnd.github+json", retries: int = 5):
+    """One API call with backoff for GitHub's secondary rate limit."""
     url = path if path.startswith("http") else API + path
     data = None
     headers = {
@@ -50,26 +51,38 @@ def request(method: str, path: str, token: str, payload=None, *, raw=False,
         data = json.dumps(payload).encode()
         headers["Content-Type"] = "application/json"
 
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            body = resp.read()
-            if raw:
-                return body
-            if not body:
-                return None
-            return json.loads(body)
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")[:600]
-        raise RuntimeError(f"{method} {url} -> {exc.code}: {detail}") from exc
+    attempt = 0
+    while True:
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                body = resp.read()
+                if raw:
+                    return body
+                if not body:
+                    return None
+                return json.loads(body)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace")[:600]
+            retryable = exc.code in (403, 429) and "rate limit" in detail.lower()
+            if retryable and attempt < retries:
+                wait = int(exc.headers.get("Retry-After") or 0) or min(60, 4 * (2 ** attempt))
+                attempt += 1
+                print(f"  rate limited, retrying in {wait}s (attempt {attempt}/{retries})")
+                time.sleep(wait)
+                continue
+            raise RuntimeError(f"{method} {url} -> {exc.code}: {detail}") from exc
 
 
 def request_optional(method: str, path: str, token: str):
-    """Return None instead of raising on 404."""
+    """Return None on 404, and on the 409 an empty repository answers with."""
     try:
         return request(method, path, token)
     except RuntimeError as exc:
-        if " -> 404:" in str(exc):
+        message = str(exc)
+        if " -> 404:" in message:
+            return None
+        if " -> 409:" in message and "empty" in message.lower():
             return None
         raise
 
@@ -146,15 +159,47 @@ def remote_head(token: str, owner: str, repo: str, branch: str) -> str | None:
     return ref["object"]["sha"] if ref else None
 
 
+def bootstrap_empty_repo(token: str, owner: str, repo: str, branch: str) -> None:
+    """A brand-new repository has no commits, and the Git Data API answers 409
+    "Git Repository is empty" for blob creation. Seed one commit through the
+    Contents API first; the tree we push next simply drops the seed file."""
+    payload = {
+        "message": "chore: initialise repository",
+        "content": base64.b64encode(b"bootstrap\n").decode(),
+    }
+    try:
+        request("PUT", f"/repos/{owner}/{repo}/contents/.bootstrap", token,
+                dict(payload, branch=branch))
+        print(f"bootstrapped empty repository on {branch}")
+    except RuntimeError as exc:
+        if " -> 422:" in str(exc) or " -> 409:" in str(exc):
+            # Branch name not known to the repo yet: let GitHub pick the default.
+            request("PUT", f"/repos/{owner}/{repo}/contents/.bootstrap", token, payload)
+            print("bootstrapped empty repository on the default branch")
+        else:
+            raise
+
+
 def push_tree(token: str, owner: str, repo: str, branch: str, message: str) -> str:
     files = tracked_files()
     if not files:
         raise SystemExit("no files to publish")
 
+    parent = remote_head(token, owner, repo, branch)
+    if parent is None and remote_head(token, owner, repo, branch) is None:
+        # Nothing on this branch yet.
+        bootstrap_empty_repo(token, owner, repo, branch)
+        parent = remote_head(token, owner, repo, branch)
+
     print(f"uploading {len(files)} blobs …")
     entries = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        futures = [pool.submit(make_blob, token, owner, repo, f) for f in files]
+    # GitHub's secondary rate limit bites around ~10 writes/second; two workers
+    # plus the small delay keeps a large tree well under it.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futures = []
+        for item in files:
+            futures.append(pool.submit(make_blob, token, owner, repo, item))
+            time.sleep(0.08)
         for index, future in enumerate(concurrent.futures.as_completed(futures), 1):
             entries.append(future.result())
             if index % 20 == 0 or index == len(files):
@@ -162,7 +207,6 @@ def push_tree(token: str, owner: str, repo: str, branch: str, message: str) -> s
 
     entries.sort(key=lambda e: e["path"])
     tree = request("POST", f"/repos/{owner}/{repo}/git/trees", token, {"tree": entries})
-    parent = remote_head(token, owner, repo, branch)
 
     if parent:
         parent_commit = request("GET", f"/repos/{owner}/{repo}/git/commits/{parent}", token)
@@ -265,12 +309,13 @@ def main() -> int:
     repo_info = ensure_repo(args.token, owner, args.repo, args.visibility, args.description)
     full = repo_info["full_name"]
     owner, repo = full.split("/")
+    branch = repo_info.get("default_branch") or args.branch
 
-    push_tree(args.token, owner, repo, args.branch, args.message)
+    push_tree(args.token, owner, repo, branch, args.message)
 
     if args.trigger or args.watch:
         started = time.time()
-        trigger_workflow(args.token, owner, repo, "ios.yml", args.branch)
+        trigger_workflow(args.token, owner, repo, "ios.yml", branch)
         if args.watch:
             run = None
             for _ in range(30):
