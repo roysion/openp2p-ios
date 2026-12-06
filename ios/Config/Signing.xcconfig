@@ -18,8 +18,8 @@ APP_BUNDLE_ID = cn.openp2p.ios
 EXT_BUNDLE_ID = cn.openp2p.ios.tunnel
 APP_GROUP_ID = group.cn.openp2p.ios
 
-# Manual signing needs the profile *name* per target (two profiles: app + appex).
+// Manual signing needs the profile name per target (two profiles: app + appex).
 APP_PROFILE =
 EXT_PROFILE =
-# Any valid code-signing identity; CI overrides it with the imported one.
+// Any valid code-signing identity; CI overrides it with the imported one.
 CODE_SIGN_IDENTITY_NAME = Apple Development
