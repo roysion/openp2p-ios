@@ -37,6 +37,11 @@ jobs:
       - name: Vet (iOS tags)
         run: GOOS=ios GOARCH=arm64 CGO_ENABLED=0 go vet ./core ./iosapi
 
+      # The NAT46 translator does checksum arithmetic; a regression there would
+      # corrupt every translated packet, so the unit tests run in CI.
+      - name: Test (NAT46 translation)
+        run: go test ./core -run TestNAT46 -v
+
       - name: gofmt
         run: |
           out=$(gofmt -l core/bandwidth.go core/ios_support.go core/optun_ios.go iosapi)
