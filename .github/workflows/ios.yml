@@ -18,6 +18,10 @@ on:
         description: "App Group（留空用默认值）"
         required: false
         default: ""
+      strip_extension:
+        description: "删除 PlugIns 里的隧道扩展（仅转发模式：这样一份描述文件就能签）填 1"
+        required: false
+        default: ""
 
 concurrency:
   group: ios-${{ github.ref }}
@@ -157,11 +161,17 @@ jobs:
             build
 
       - name: Package unsigned ipa
+        env:
+          STRIP_EXTENSION: ${{ inputs.strip_extension }}
         run: |
           set -euo pipefail
           APP="build/Build/Products/Release-iphoneos/OpenP2P.app"
           ls -la build/Build/Products/Release-iphoneos/ || true
           test -d "$APP"
+          if [ "$STRIP_EXTENSION" = "1" ]; then
+            echo "forward-only packaging: removing the tunnel extension so a single profile can sign the app"
+            rm -rf "$APP/PlugIns"
+          fi
           rm -rf out && mkdir -p out/Payload
           cp -R "$APP" out/Payload/
           cd out && zip -qry OpenP2P-unsigned.ipa Payload
