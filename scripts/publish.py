@@ -122,13 +122,37 @@ def ensure_repo(token: str, owner: str, repo: str, visibility: str, description:
 # ---------------------------------------------------------------- git plumbing
 
 
+EXEC_MODE = "100755"
+FILE_MODE = "100644"
+
+
 def tracked_files() -> list[Path]:
+    """All tracked files, in git order."""
+    return [path for path, _ in tracked_files_with_modes()]
+
+
+def tracked_files_with_modes() -> list[tuple[Path, str]]:
+    """(path, git mode) pairs.
+
+    The mode matters: pushing everything as 100644 strips the executable bit
+    from shell scripts, and CI then fails with "Permission denied".
+    """
     try:
-        out = subprocess.run(["git", "ls-files", "-z"], cwd=REPO_ROOT,
+        out = subprocess.run(["git", "ls-files", "-s", "-z"], cwd=REPO_ROOT,
                              capture_output=True, check=True).stdout
-        names = [n for n in out.split(b"\0") if n]
-        if names:
-            return [REPO_ROOT / n.decode() for n in names]
+        pairs: list[tuple[Path, str]] = []
+        for entry in out.split(b"\0"):
+            if not entry:
+                continue
+            meta, _, raw_path = entry.partition(b"\t")
+            parts = meta.split()
+            if len(parts) < 2:
+                continue
+            mode = parts[0].decode()
+            path = raw_path.decode()
+            pairs.append((REPO_ROOT / path, mode if mode.startswith("100") else FILE_MODE))
+        if pairs:
+            return pairs
     except (subprocess.CalledProcessError, FileNotFoundError):
         pass
     # Fallback: walk the tree, skipping the directories we never publish.
@@ -143,7 +167,7 @@ def tracked_files() -> list[Path]:
     return files
 
 
-def make_blob(token: str, owner: str, repo: str, path: Path) -> dict:
+def make_blob(token: str, owner: str, repo: str, path: Path, mode: str = FILE_MODE) -> dict:
     content = path.read_bytes()
     payload = {
         "content": base64.b64encode(content).decode(),
@@ -151,7 +175,16 @@ def make_blob(token: str, owner: str, repo: str, path: Path) -> dict:
     }
     sha = request("POST", f"/repos/{owner}/{repo}/git/blobs", token, payload)["sha"]
     relative = path.relative_to(REPO_ROOT).as_posix()
-    return {"path": relative, "mode": "100644", "type": "blob", "sha": sha}
+    return {"path": relative, "mode": mode, "type": "blob", "sha": sha}
+
+
+def mode_map() -> dict[str, str]:
+    return {path.relative_to(REPO_ROOT).as_posix(): mode
+            for path, mode in tracked_files_with_modes()}
+
+
+def executable_paths() -> list[str]:
+    return [relative for relative, mode in mode_map().items() if mode == EXEC_MODE]
 
 
 def remote_head(token: str, owner: str, repo: str, branch: str) -> str | None:
@@ -253,14 +286,18 @@ def push_incremental(token: str, owner: str, repo: str, branch: str, head_sha: s
     print(f"incremental publish: {len(upload)} changed, {len(delete)} deleted")
     head_commit = request("GET", f"/repos/{owner}/{repo}/git/commits/{head_sha}", token)
 
+    modes = mode_map()
+    # Executable files are always re-attached: an earlier full push created them
+    # with mode 100644, which makes CI fail with "Permission denied".
+    todo = list(dict.fromkeys(upload + executable_paths()))
     entries = []
-    for relative in upload:
+    for relative in todo:
         path = REPO_ROOT / relative
         if not path.is_file():
             continue
-        entries.append(make_blob(token, owner, repo, path))
+        entries.append(make_blob(token, owner, repo, path, modes.get(relative, FILE_MODE)))
     for relative in delete:
-        entries.append({"path": relative, "mode": "100644", "type": "blob", "sha": None})
+        entries.append({"path": relative, "mode": FILE_MODE, "type": "blob", "sha": None})
 
     tree = request("POST", f"/repos/{owner}/{repo}/git/trees", token,
                    {"base_tree": head_commit["tree"]["sha"], "tree": entries})
@@ -295,12 +332,13 @@ def push_tree(token: str, owner: str, repo: str, branch: str, message: str) -> s
 
     print(f"uploading {len(files)} blobs …")
     entries = []
+    pairs = tracked_files_with_modes()
     # GitHub's secondary rate limit bites around ~10 writes/second; two workers
     # plus the small delay keeps a large tree well under it.
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         futures = []
-        for item in files:
-            futures.append(pool.submit(make_blob, token, owner, repo, item))
+        for item, mode in pairs:
+            futures.append(pool.submit(make_blob, token, owner, repo, item, mode))
             time.sleep(0.08)
         for index, future in enumerate(concurrent.futures.as_completed(futures), 1):
             entries.append(future.result())

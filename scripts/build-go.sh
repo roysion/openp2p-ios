@@ -28,14 +28,24 @@ if [[ "$GO_VERSION" != *"1.20"* ]]; then
   echo "         quic-go v0.34 is known-good on 1.20 only; continue at your own risk."
 fi
 
+GOBIND_PIN="7c4916698cc93475ebfea76748ee0faba2deb2a5"
+
+export PATH="$PATH:$(go env GOPATH)/bin"
 if ! command -v gomobile >/dev/null; then
   echo "installing gomobile (pinned to the Go 1.20 compatible commit)..."
-  go install golang.org/x/mobile/cmd/gomobile@7c4916698cc93475ebfea76748ee0faba2deb2a5
-  go install golang.org/x/mobile/cmd/gobind@7c4916698cc93475ebfea76748ee0faba2deb2a5
-  export PATH="$PATH:$(go env GOPATH)/bin"
+  go install "golang.org/x/mobile/cmd/gomobile@${GOBIND_PIN}"
+fi
+if ! command -v gobind >/dev/null; then
+  echo "installing gobind (pinned)..."
+  go install "golang.org/x/mobile/cmd/gobind@${GOBIND_PIN}"
 fi
 
-gomobile init
+# Deliberately NO `gomobile init`: it runs `go install gobind@latest`, and the
+# current latest requires Go 1.26 while the openp2p core pins Go 1.20.
+# `gomobile bind` only needs gobind on PATH, which the lines above guarantee.
+echo "gomobile: $(command -v gomobile)"
+echo "gobind:   $(command -v gobind)"
+
 mkdir -p "$OUT_DIR"
 
 cd "$ROOT/gosrc"
