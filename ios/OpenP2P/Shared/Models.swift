@@ -92,9 +92,11 @@ struct Profile: Codable, Identifiable, Hashable {
     }
 
     /// A sane default node name for this device, e.g. `iPhone-15-Pro-ios`.
+    /// `ProcessInfo.hostName` exists on iOS (unlike `Host`, which is macOS-only)
+    /// and inside the extension as well.
     static func suggestedNodeName() -> String {
-        let host = Host.current().localizedName ?? "iPhone"
-        return sanitizedNodeName(host)
+        let host = ProcessInfo.processInfo.hostName
+        return sanitizedNodeName(host.isEmpty ? "iPhone" : host)
     }
 
     func jsonDictionary() -> [String: Any] {

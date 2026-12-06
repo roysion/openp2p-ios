@@ -127,9 +127,10 @@ enum TunnelNetworking {
         // stable IPv6 handle for this node.
         let ula = ULA.addressing(network: subnet, virtualIPv4: me.ip)
         if let ula {
-            let ipv6 = NEIPv6Settings(addresses: [ula.address], networkPrefixLengths: [64])
+            let ipv6 = NEIPv6Settings(addresses: [ula.address],
+                                      networkPrefixLengths: [NSNumber(value: 64)])
             ipv6.includedRoutes = [NEIPv6Route(destinationAddress: ula.prefixAddress,
-                                              networkPrefixLength: 64)]
+                                              networkPrefixLength: NSNumber(value: 64))]
             settings.ipv6Settings = ipv6
         }
 
