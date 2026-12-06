@@ -324,29 +324,25 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Editing a forward is delete-then-add: the core keys apps by
+    /// (protocol, srcPort), so a changed port or protocol is a new identity.
     func updateApp(old: ForwardApp, new: ForwardApp) async {
-        await deleteApp(ForwardApp(appName: old.appName,
-                                   peerNode: old.peerNode,
-                                   protocolName: old.protocolName,
-                                   srcPort: old.srcPort,
-                                   dstHost: old.dstHost,
-                                   dstPort: old.dstPort,
-                                   whitelist: old.whitelist,
-                                   enabled: old.enabled,
-                                   forceRelay: old.forceRelay), silent: true)
+        await deleteForward(protocolName: old.protocolName, srcPort: old.srcPort, silent: true)
         await addApp(new)
     }
 
     func deleteApp(_ app: ForwardRuntime, silent: Bool = false) async {
+        await deleteForward(protocolName: app.protocolName, srcPort: app.srcPort, silent: silent)
+    }
+
+    func deleteForward(protocolName: String, srcPort: Int, silent: Bool) async {
         guard let profile = activeProfile else { return }
+        let payload = ["protocol": protocolName, "srcPort": "\(srcPort)"]
         if tunnel.isConnected {
-            _ = await tunnel.send(action: "deleteApp",
-                                  payload: ["protocol": app.protocolName, "srcPort": "\(app.srcPort)"])
+            _ = await tunnel.send(action: "deleteApp", payload: payload)
             await refreshApps()
         } else {
-            queue(.init(action: "deleteApp",
-                        payload: ["protocol": app.protocolName, "srcPort": "\(app.srcPort)"]),
-                  profile: profile)
+            queue(.init(action: "deleteApp", payload: payload), profile: profile)
             apps = offlineApps()
         }
         if !silent { show(L10n.s("已删除", "Deleted")) }
