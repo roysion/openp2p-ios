@@ -36,6 +36,10 @@ on:
         description: "App Group（需在描述文件里）"
         required: false
         default: ""
+      ext_profile_name:
+        description: "【对照实验】强制指定扩展使用的 profile 名；留空则用 .tunnel 那份"
+        required: false
+        default: ""
 
 jobs:
   sign:
@@ -225,7 +229,7 @@ jobs:
           EXT_BUNDLE_ID: ${{ steps.identity.outputs.ext_bundle_id }}
           APP_GROUP_ID: ${{ steps.identity.outputs.app_group_id }}
           APP_PROFILE: ${{ steps.profiles.outputs.app_profile_name }}
-          EXT_PROFILE: ${{ steps.profiles.outputs.ext_profile_name }}
+          EXT_PROFILE: ${{ inputs.ext_profile_name || steps.profiles.outputs.ext_profile_name }}
         run: |
           set -euo pipefail
           identity=$(security find-identity -v -p codesigning | head -1 | awk '{print $2}')
