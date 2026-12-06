@@ -159,6 +159,58 @@ jobs:
             echo "tunnel profile name: ${ext_name}"
           fi
 
+      # Proves the three things that most often break a purchased signing bundle,
+      # before any build output is involved: the key imports, the identity can
+      # actually sign, and the profile matches the bundle id we are about to use.
+      - name: Preflight (identity + profile + codesign smoke test)
+        env:
+          APP_BUNDLE_ID: ${{ steps.identity.outputs.app_bundle_id }}
+          APP_GROUP_ID: ${{ steps.identity.outputs.app_group_id }}
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+        run: |
+          set -euo pipefail
+          echo "== identities =="
+          security find-identity -v -p codesigning | tee /tmp/ids.txt
+
+          identity=$(head -1 /tmp/ids.txt | awk '{print $2}')
+          [ -n "$identity" ] || { echo "::error::no code-signing identity was imported"; exit 1; }
+
+          echo "== signing smoke test (throwaway copy of /bin/ls) =="
+          cp /bin/ls /tmp/sign-probe
+          codesign -f -s "$identity" --timestamp=none /tmp/sign-probe
+          codesign -dv /tmp/sign-probe 2>&1 | grep -E 'Identifier|Authority|TeamIdentifier' || true
+          echo "identity can sign: OK"
+
+          echo "== certificate vs team =="
+          security find-certificate -c "Distribution" -p > /tmp/dist.pem 2>/dev/null || \
+            security find-identity -v -p codesigning >/dev/null
+          if [ -s /tmp/dist.pem ]; then
+            openssl x509 -in /tmp/dist.pem -noout -subject -enddate
+            if ! openssl x509 -in /tmp/dist.pem -noout -subject | grep -q "$TEAM_ID"; then
+              echo "::warning::certificate subject does not contain team $TEAM_ID"
+            fi
+          fi
+
+          echo "== profile vs bundle id =="
+          profile="$RUNNER_TEMP/app.mobileprovision"
+          decoded="$RUNNER_TEMP/app.plist"
+          security cms -D -i "$profile" > "$decoded"
+          app_id=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$decoded")
+          echo "profile app id : $app_id"
+          echo "build app id   : $TEAM_ID.$APP_BUNDLE_ID"
+          if [ "$app_id" != "$TEAM_ID.$APP_BUNDLE_ID" ]; then
+            echo "::error::profile App ID ($app_id) does not match $TEAM_ID.$APP_BUNDLE_ID — set APP_BUNDLE_ID to the id in the profile"
+            exit 1
+          fi
+          groups=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.security.application-groups' "$decoded" | tr -d ' ')
+          echo "profile groups : $groups"
+          case "$groups" in
+            *"$APP_GROUP_ID"*) echo "app group is in the profile: OK" ;;
+            *) echo "::error::APP_GROUP_ID=$APP_GROUP_ID is not listed in the profile"; exit 1 ;;
+          esac
+
+          echo "== preflight passed =="
+
       - name: Build Go framework
         run: ./scripts/build-go.sh release
 
