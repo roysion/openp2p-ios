@@ -133,7 +133,7 @@ final class IKEv2Controller: NSObject, ObservableObject {
             try await manager.saveToPreferences()
             try await manager.loadFromPreferences()
             self.manager = manager
-            manager.connection.startVPNTunnel()
+            try manager.connection.startVPNTunnel()
             status = manager.connection.status
             Log.app.info("IKEv2 connect requested for \(settings.server, privacy: .public)")
         } catch {
