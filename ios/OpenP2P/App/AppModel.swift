@@ -33,21 +33,30 @@ final class AppModel: ObservableObject {
     /// - forward: inside the app process, port forwarding only, no profile needed
     enum RunMode: String, CaseIterable, Identifiable {
         case vpn
+        case ikev2
         case forward
 
         var id: String { rawValue }
+
         var title: String {
             switch self {
-            case .vpn: return L10n.s("VPN 模式（组网 + 转发）", "VPN mode (SDWAN + forwards)")
-            case .forward: return L10n.s("仅转发模式（无需扩展权限）", "Forward-only (no extension needed)")
+            case .vpn: return L10n.s("扩展组网（两份描述文件）", "Extension tunnel (two profiles)")
+            case .ikev2: return L10n.s("IKEv2 系统 VPN（一份描述文件）", "IKEv2 system VPN (one profile)")
+            case .forward: return L10n.s("仅转发（无 VPN 权限）", "Forward-only (no VPN)")
             }
         }
+
         var detail: String {
             switch self {
-            case .vpn: return L10n.s("核心跑在 Network Extension 里，需要两份描述文件",
-                                     "Core runs in the Network Extension; needs two profiles")
-            case .forward: return L10n.s("核心跑在 App 内，只能做端口转发，App 进入后台会暂停",
-                                         "Core runs in the app; forwards only, pauses in background")
+            case .vpn:
+                return L10n.s("核心跑在 Network Extension 里，真 P2P 组网，后台常驻；需要主 App 与 .tunnel 两份描述文件",
+                              "Core in the Network Extension, true P2P, runs in background; needs two profiles")
+            case .ikev2:
+                return L10n.s("用系统内置 IKEv2 连到一台网关，系统级 VPN、后台常驻；流量经网关转发，需要一台端点",
+                              "System IKEv2 tunnel to a gateway: background VPN without an extension; traffic goes through the gateway")
+            case .forward:
+                return L10n.s("核心跑在 App 内，只能做端口转发，App 进入后台会暂停",
+                              "Core runs in the app; forwards only, pauses in background")
             }
         }
     }
@@ -72,6 +81,12 @@ final class AppModel: ObservableObject {
 
     let tunnel = TunnelController()
     private let forwardCore = ForwardCore()
+    let ikev2 = IKEv2Controller()
+    /// IKEv2 endpoint configuration, persisted per profile (no secret here).
+    @Published var ikev2Settings = IKEv2Controller.Settings()
+    /// Pre-shared key typed by the user; handed to the controller which stores a
+    /// keychain reference, never plain text in a file.
+    @Published var ikev2PSK = ""
     /// Forwards the user wants, persisted independently of the core. The core
     /// refuses to write config.json before it has a token, so anything added
     /// while it is stopped would otherwise be lost.
@@ -120,6 +135,7 @@ final class AppModel: ObservableObject {
         profiles = store.profiles
         activeProfile = store.active
         loadDesiredForwards()
+        loadIKEv2Settings()
         onDemand = OnDemandConfig.load()
         if !BuildVariant.hasTunnelExtension, runMode == .vpn {
             runMode = .forward
@@ -142,6 +158,10 @@ final class AppModel: ObservableObject {
     }
 
     private func tick() async {
+        if runMode == .ikev2 {
+            await ikev2.refresh()
+            return
+        }
         if runMode == .forward {
             if forwardCore.isRunning {
                 let snap = forwardCore.status()
@@ -247,6 +267,7 @@ final class AppModel: ObservableObject {
         activeProfile = profile
         profiles = store.profiles
         loadDesiredForwards()
+        loadIKEv2Settings()
         resetRates()
         Task {
             if tunnel.isConnected {
@@ -270,6 +291,27 @@ final class AppModel: ObservableObject {
             return
         }
         desiredForwards = list
+    }
+
+    private var ikev2SettingsURL: URL? {
+        activeProfile.map { AppGroup.container.appendingPathComponent("ikev2-\($0.id.uuidString).json") }
+    }
+
+    func loadIKEv2Settings() {
+        guard let url = ikev2SettingsURL,
+              let data = try? Data(contentsOf: url),
+              let settings = try? JSONDecoder().decode(IKEv2Controller.Settings.self, from: data) else {
+            ikev2Settings = IKEv2Controller.Settings()
+            return
+        }
+        ikev2Settings = settings
+    }
+
+    func saveIKEv2Settings(_ settings: IKEv2Controller.Settings) {
+        ikev2Settings = settings
+        guard let url = ikev2SettingsURL,
+              let data = try? JSONEncoder().encode(settings) else { return }
+        try? data.write(to: url, options: .atomic)
     }
 
     private func saveDesiredForwards() {
@@ -364,6 +406,17 @@ final class AppModel: ObservableObject {
             }
         }
 
+        if runMode == .ikev2 {
+            let psk = ikev2PSK
+            guard !psk.isEmpty else {
+                show(L10n.s("请先在设置里填写 IKEv2 预共享密钥", "Enter the IKEv2 pre-shared key in Settings first"))
+                return
+            }
+            await ikev2.connect(settings: ikev2Settings, psk: psk)
+            if let error = ikev2.lastError { show(error) }
+            return
+        }
+
         do {
             let token = try currentToken(for: profile, context: context)
             if runMode == .forward {
@@ -397,10 +450,13 @@ final class AppModel: ObservableObject {
     }
 
     func disconnect() async {
-        if runMode == .forward {
+        switch runMode {
+        case .forward:
             forwardCore.stop()
             apps = offlineApps()
-        } else {
+        case .ikev2:
+            await ikev2.disconnect()
+        case .vpn:
             await tunnel.disconnect()
         }
         resetRates()
@@ -411,6 +467,9 @@ final class AppModel: ObservableObject {
     func setRunMode(_ mode: RunMode) async {
         guard mode != runMode else { return }
         await disconnect()
+        await tunnel.disconnect()
+        await ikev2.disconnect()
+        forwardCore.stop()
         runMode = mode
         snapshot = .empty
         apps = offlineApps()
@@ -435,10 +494,15 @@ final class AppModel: ObservableObject {
     }
 
     var isConnected: Bool {
-        runMode == .forward ? forwardCore.isOnline : tunnel.isConnected
+        switch runMode {
+        case .forward: return forwardCore.isOnline
+        case .ikev2: return ikev2.isConnected
+        case .vpn: return tunnel.isConnected
+        }
     }
 
     var statusLabel: String {
+        if runMode == .ikev2 { return ikev2.statusLabel }
         if runMode == .forward {
             if forwardCore.isOnline { return L10n.s("仅转发运行中", "Forwarding") }
             let error = forwardCore.stateError
