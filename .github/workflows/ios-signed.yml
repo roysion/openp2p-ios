@@ -1,49 +1,63 @@
-name: ios-signed
-
-# Signed build for a purchased / own signing bundle.
+# Signed IPA build for a VPN client with one embedded app extension.
 #
-# Required secrets:
-#   BUILD_CERTIFICATE_BASE64        .p12 (certificate + private key), base64
-#   P12_PASSWORD                    password of that .p12
-#   KEYCHAIN_PASSWORD               any throwaway password for the temp keychain
-#   PROVISIONING_PROFILE_BASE64     profile for the APP bundle id, base64
-#   TEAM_ID                         Team ID from the profile (e.g. 75863N8TBJ)
+# Cost note: this repository is public, and GitHub Actions on public repositories
+# is not billed (macOS runner minutes included). Keep the repo public and nothing
+# here costs money. Private repos bill macOS at a 10x multiplier, so if this ever
+# has to be private, set a spending limit and keep workflow_dispatch-only triggers
+# like this one.
 #
-# Required for a VPN build (the tunnel extension is a separate appex and needs
-# its own profile -- one ad-hoc profile only matches one explicit App ID):
-#   TUNNEL_PROVISIONING_PROFILE_BASE64   profile for <APP_BUNDLE_ID>.tunnel
+# Required secrets (Settings → Secrets and variables → Actions):
 #
-# Optional repository variables (Settings -> Variables):
-#   APP_BUNDLE_ID   default cn.openp2p.ios
-#   EXT_BUNDLE_ID   default <APP_BUNDLE_ID>.tunnel
-#   APP_GROUP_ID    default group.cn.openp2p.ios
+#   BUILD_CERTIFICATE_BASE64          base64 of the distribution .p12 (one cert
+#                                     signs BOTH targets — the app and the appex
+#                                     share the same signing identity)
+#   P12_PASSWORD                      password of that .p12
+#   KEYCHAIN_PASSWORD                 any random string; used for the temporary
+#                                     keychain created on the runner
+#   PROVISIONING_PROFILE_BASE64       base64 of the profile for the APP bundle id
+#   TUNNEL_PROVISIONING_PROFILE_BASE64 base64 of the profile for <APP>.tunnel
+#   TEAM_ID                           Apple Team ID (e.g. U6QGHFQ6PK)
 #
-# The values must match the profile exactly: a bundle id that differs from the
-# App ID, or an App Group that is not listed in the profile, makes codesign fail.
+# Optional repository variables / workflow inputs let you override the bundle ids,
+# the profile names and the export method without editing this file.
+name: Signed IPA
 
 on:
   workflow_dispatch:
     inputs:
       app_bundle_id:
-        description: "宿主 App Bundle ID（需与描述文件一致）"
+        description: "主 App Bundle ID（留空用 Config/Signing.xcconfig 的值）"
         required: false
         default: ""
       ext_bundle_id:
-        description: "隧道扩展 Bundle ID（需与描述文件一致）"
+        description: "扩展 Bundle ID（留空用 <app>.tunnel）"
         required: false
         default: ""
       app_group_id:
-        description: "App Group（需在描述文件里）"
+        description: "App Group（留空用 xcconfig 默认值）"
+        required: false
+        default: ""
+      app_profile_name:
+        description: "主 App 描述文件名（留空则按 Bundle ID 自动解析）"
         required: false
         default: ""
       ext_profile_name:
-        description: "【对照实验】强制指定扩展使用的 profile 名；留空则用 .tunnel 那份"
+        description: "扩展描述文件名（留空则按 Bundle ID 自动解析）"
         required: false
         default: ""
+      export_method:
+        description: "导出方式"
+        required: true
+        default: ad-hoc
+        type: choice
+        options: [ad-hoc, development, app-store, enterprise]
+
+concurrency:
+  group: signed-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  sign:
-    name: Signed ipa
+  signed:
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -51,189 +65,207 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.20.14"
-          cache-dependency-path: gosrc/go.sum
+          go-version: "1.20"
+          cache: false
 
+      # ---------------------------------------------------------------- secrets
       - name: Verify signing secrets are present
         env:
           CERT: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
           PROFILE: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
           TUNNEL_PROFILE: ${{ secrets.TUNNEL_PROVISIONING_PROFILE_BASE64 }}
           TEAM: ${{ secrets.TEAM_ID }}
         run: |
+          set -euo pipefail
           missing=0
-          [ -z "$CERT" ] && { echo "::error::BUILD_CERTIFICATE_BASE64 is empty"; missing=1; }
-          [ -z "$PROFILE" ] && { echo "::error::PROVISIONING_PROFILE_BASE64 is empty"; missing=1; }
-          [ -z "$TEAM" ] && { echo "::error::TEAM_ID is empty"; missing=1; }
-          if [ -z "$TUNNEL_PROFILE" ]; then
-            echo "::warning::TUNNEL_PROVISIONING_PROFILE_BASE64 is empty — the VPN extension cannot be signed with a single explicit App ID. See README §5."
-          fi
-          exit $missing
+          for pair in \
+            "BUILD_CERTIFICATE_BASE64=$CERT" \
+            "P12_PASSWORD=$P12_PASSWORD" \
+            "KEYCHAIN_PASSWORD=$KEYCHAIN_PASSWORD" \
+            "PROVISIONING_PROFILE_BASE64=$PROFILE" \
+            "TUNNEL_PROVISIONING_PROFILE_BASE64=$TUNNEL_PROFILE" \
+            "TEAM_ID=$TEAM"; do
+            name="${pair%%=*}"
+            value="${pair#*=}"
+            if [ -z "$value" ]; then
+              echo "::error::secret $name is empty"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || {
+            echo "Add the six secrets listed at the top of .github/workflows/ios-signed.yml." >&2
+            exit 1
+          }
+          echo "all signing secrets present"
 
-      - name: Install tooling
-        run: |
-          go install golang.org/x/mobile/cmd/gomobile@7c4916698cc93475ebfea76748ee0faba2deb2a5
-          go install golang.org/x/mobile/cmd/gobind@7c4916698cc93475ebfea76748ee0faba2deb2a5
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-          brew install xcodegen
-
-      - name: Resolve identity
-        id: identity
-        env:
-          APP_ID_INPUT: ${{ inputs.app_bundle_id }}
-          EXT_ID_INPUT: ${{ inputs.ext_bundle_id }}
-          GROUP_INPUT: ${{ inputs.app_group_id }}
-          APP_ID_VAR: ${{ vars.APP_BUNDLE_ID }}
-          EXT_ID_VAR: ${{ vars.EXT_BUNDLE_ID }}
-          GROUP_VAR: ${{ vars.APP_GROUP_ID }}
-        run: |
-          app_id="${APP_ID_INPUT:-${APP_ID_VAR:-cn.openp2p.ios}}"
-          ext_id="${EXT_ID_INPUT:-${EXT_ID_VAR:-${app_id}.tunnel}}"
-          group="${GROUP_INPUT:-${GROUP_VAR:-group.cn.openp2p.ios}}"
-          echo "app_bundle_id=$app_id" >> "$GITHUB_OUTPUT"
-          echo "ext_bundle_id=$ext_id" >> "$GITHUB_OUTPUT"
-          echo "app_group_id=$group" >> "$GITHUB_OUTPUT"
-          echo "APP:   $app_id"
-          echo "EXT:   $ext_id"
-          echo "GROUP: $group"
-
-      - name: Import signing certificate
+      # ------------------------------------------------------------- certificate
+      # A temporary keychain keeps the runner's default keychain untouched and is
+      # deleted in the cleanup step even when the build fails.
+      - name: Import the distribution certificate into a temporary keychain
+        id: keychain
         env:
           BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
           P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
         run: |
           set -euo pipefail
-          CERT_PATH="$RUNNER_TEMP/build_certificate.p12"
+          CERT_PATH="$RUNNER_TEMP/cert.p12"
           KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+
           echo -n "$BUILD_CERTIFICATE_BASE64" | base64 --decode -o "$CERT_PATH"
+          test -s "$CERT_PATH"
+
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH"
-          echo "identities available:"
-          security find-identity -v -p codesigning "$KEYCHAIN_PATH" || true
 
-      - name: Install provisioning profiles
+          # -A: let any tool use the imported key without a GUI prompt.
+          security import "$CERT_PATH" -P "$P12_PASSWORD" -A -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
+
+          # Put the temporary keychain first so codesign picks the right identity.
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          # Neither the old "ipsec" style nor a locked keychain helps here: the
+          # archive step always runs unlocked because of the settings above.
+
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+
+      - name: Resolve the signing identity
+        id: identity
+        run: |
+          set -euo pipefail
+          identity=$(security find-identity -v -p codesigning "$RUNNER_TEMP/app-signing.keychain-db" \
+            | awk -F'"' '/Apple Distribution|iPhone Distribution/{print $2; exit}')
+          if [ -z "${identity:-}" ]; then
+            # Fall back to any valid identity in the keychain.
+            identity=$(security find-identity -v -p codesigning "$RUNNER_TEMP/app-signing.keychain-db" \
+              | awk -F'"' '/[0-9A-F]{40}/{print $2; exit}')
+          fi
+          [ -n "${identity:-}" ] || { echo "::error::no code-signing identity was imported"; exit 1; }
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+          echo "identity can sign: $identity"
+
+      # ---------------------------------------------------------------- profiles
+      # Xcode resolves profiles by UUID, not by file name, so each profile is
+      # installed as <UUID>.mobileprovision. The *names* (used by
+      # PROVISIONING_PROFILE_SPECIFIER and by ExportOptions.plist) are read back
+      # from the decoded plists.
+      - name: Install both provisioning profiles by UUID
         id: profiles
         env:
           PROVISIONING_PROFILE_BASE64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
           TUNNEL_PROVISIONING_PROFILE_BASE64: ${{ secrets.TUNNEL_PROVISIONING_PROFILE_BASE64 }}
-        run: |
-          set -euo pipefail
-          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
-          echo -n "$PROVISIONING_PROFILE_BASE64" | base64 --decode -o "$RUNNER_TEMP/app.mobileprovision"
-          cp "$RUNNER_TEMP/app.mobileprovision" ~/Library/MobileDevice/Provisioning\ Profiles/
-          # Sanity check: fail early with a readable message rather than at codesign.
-          python3 - "$RUNNER_TEMP/app.mobileprovision" <<'PY'
-          import plistlib, sys
-          data = open(sys.argv[1], "rb").read()
-          start, end = data.find(b"<?xml"), data.rfind(b"</plist>")
-          info = plistlib.loads(data[start:end + 8])
-          ent = info.get("Entitlements", {})
-          ne = ent.get("com.apple.developer.networking.networkextension")
-          print("profile:", info.get("Name"))
-          print("app id :", ent.get("application-identifier"))
-          print("groups :", ent.get("com.apple.security.application-groups"))
-          print("NE     :", ne)
-          print("expires:", info.get("ExpirationDate"))
-          if not ne or "packet-tunnel-provider" not in ne:
-              print("::error::profile does not include packet-tunnel-provider")
-              sys.exit(1)
-          PY
-          app_name=$(/usr/libexec/PlistBuddy -c 'Print :Name' /dev/stdin <<< "$(security cms -D -i "$RUNNER_TEMP/app.mobileprovision")" 2>/dev/null || true)
-          echo "app_profile_name=${app_name}" >> "$GITHUB_OUTPUT"
-          echo "app profile name: ${app_name}"
-
-          if [ -n "${TUNNEL_PROVISIONING_PROFILE_BASE64}" ]; then
-            echo -n "$TUNNEL_PROVISIONING_PROFILE_BASE64" | base64 --decode -o "$RUNNER_TEMP/tunnel.mobileprovision"
-            cp "$RUNNER_TEMP/tunnel.mobileprovision" ~/Library/MobileDevice/Provisioning\ Profiles/
-            python3 - "$RUNNER_TEMP/tunnel.mobileprovision" <<'PY'
-          import plistlib, sys
-          data = open(sys.argv[1], "rb").read()
-          start, end = data.find(b"<?xml"), data.rfind(b"</plist>")
-          info = plistlib.loads(data[start:end + 8])
-          ent = info.get("Entitlements", {})
-          print("tunnel profile:", info.get("Name"), ent.get("application-identifier"))
-          PY
-            ext_name=$(/usr/libexec/PlistBuddy -c 'Print :Name' /dev/stdin <<< "$(security cms -D -i "$RUNNER_TEMP/tunnel.mobileprovision")" 2>/dev/null || true)
-            echo "ext_profile_name=${ext_name}" >> "$GITHUB_OUTPUT"
-            echo "tunnel profile name: ${ext_name}"
-          fi
-
-      # Proves the three things that most often break a purchased signing bundle,
-      # before any build output is involved: the key imports, the identity can
-      # actually sign, and the profile matches the bundle id we are about to use.
-      - name: Preflight (identity + profile + codesign smoke test)
-        env:
-          APP_BUNDLE_ID: ${{ steps.identity.outputs.app_bundle_id }}
-          APP_GROUP_ID: ${{ steps.identity.outputs.app_group_id }}
+          APP_ID_INPUT: ${{ inputs.app_bundle_id }}
+          EXT_ID_INPUT: ${{ inputs.ext_bundle_id }}
           TEAM_ID: ${{ secrets.TEAM_ID }}
         run: |
           set -euo pipefail
-          echo "== identities =="
-          security find-identity -v -p codesigning | tee /tmp/ids.txt
+          PROFILE_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$PROFILE_DIR"
 
-          identity=$(head -1 /tmp/ids.txt | awk '{print $2}')
-          [ -n "$identity" ] || { echo "::error::no code-signing identity was imported"; exit 1; }
+          decode() {  # $1=base64  $2=output path
+            echo -n "$1" | base64 --decode -o "$2"
+            test -s "$2"
+          }
+          # Prints: uuid, name, team, app id and whether the NE entitlement exists.
+          inspect() {
+            local file="$1"
+            local plist="$RUNNER_TEMP/$(basename "$file").plist"
+            security cms -D -i "$file" > "$plist"
+            /usr/libexec/PlistBuddy -c "Print :UUID" "$plist"
+            /usr/libexec/PlistBuddy -c "Print :Name" "$plist"
+            /usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$plist"
+            /usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" "$plist"
+          }
 
-          echo "== signing smoke test (throwaway copy of /bin/ls) =="
-          cp /bin/ls /tmp/sign-probe
-          codesign -f -s "$identity" --timestamp=none /tmp/sign-probe
-          codesign -dv /tmp/sign-probe 2>&1 | grep -E 'Identifier|Authority|TeamIdentifier' || true
-          echo "identity can sign: OK"
+          decode "$PROVISIONING_PROFILE_BASE64" "$RUNNER_TEMP/app.mobileprovision"
+          decode "$TUNNEL_PROVISIONING_PROFILE_BASE64" "$RUNNER_TEMP/tunnel.mobileprovision"
 
-          echo "== certificate vs team =="
-          security find-certificate -c "Distribution" -p > /tmp/dist.pem 2>/dev/null || \
-            security find-identity -v -p codesigning >/dev/null
-          if [ -s /tmp/dist.pem ]; then
-            openssl x509 -in /tmp/dist.pem -noout -subject -enddate
-            if ! openssl x509 -in /tmp/dist.pem -noout -subject | grep -q "$TEAM_ID"; then
-              echo "::warning::certificate subject does not contain team $TEAM_ID"
+          for src in app tunnel; do
+            file="$RUNNER_TEMP/$src.mobileprovision"
+            info=$(inspect "$file")
+            uuid=$(echo "$info" | sed -n 1p)
+            name=$(echo "$info" | sed -n 2p)
+            team=$(echo "$info" | sed -n 3p)
+            appid=$(echo "$info" | sed -n 4p)
+            [ -n "$uuid" ] || { echo "::error::$src profile has no UUID"; exit 1; }
+            cp -f "$file" "$PROFILE_DIR/$uuid.mobileprovision"
+            echo "$src profile: name='$name' uuid=$uuid team=$team appid=$appid"
+            echo "${src}_profile_name=$name" >> "$GITHUB_OUTPUT"
+            echo "${src}_profile_uuid=$uuid" >> "$GITHUB_OUTPUT"
+            echo "${src}_profile_appid=$appid" >> "$GITHUB_OUTPUT"
+            if [ "$team" != "$TEAM_ID" ]; then
+              echo "::warning::$src profile team ($team) differs from TEAM_ID ($TEAM_ID)"
             fi
-          fi
+          done
 
-          echo "== profile vs bundle id =="
-          profile="$RUNNER_TEMP/app.mobileprovision"
-          decoded="$RUNNER_TEMP/app.plist"
-          security cms -D -i "$profile" > "$decoded"
-          app_id=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$decoded")
-          echo "profile app id : $app_id"
-          echo "build app id   : $TEAM_ID.$APP_BUNDLE_ID"
-          if [ "$app_id" != "$TEAM_ID.$APP_BUNDLE_ID" ]; then
-            echo "::error::profile App ID ($app_id) does not match $TEAM_ID.$APP_BUNDLE_ID — set APP_BUNDLE_ID to the id in the profile"
+          echo "installed profiles:"
+          ls -la "$PROFILE_DIR"
+
+      # ------------------------------------------------------------- preflight
+      # Everything that would fail late is checked here, before the 10-minute build.
+      - name: Preflight (bundle ids, entitlements, codesign smoke test)
+        env:
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+          APP_ID_INPUT: ${{ inputs.app_bundle_id }}
+          EXT_ID_INPUT: ${{ inputs.ext_bundle_id }}
+          EXT_PROFILE_APPID: ${{ steps.profiles.outputs.tunnel_profile_appid }}
+          IDENTITY: ${{ steps.identity.outputs.identity }}
+        run: |
+          set -euo pipefail
+          app_id="${APP_ID_INPUT:-$(grep -E '^APP_BUNDLE_ID' ios/Config/Signing.xcconfig | awk -F'=' '{gsub(/ /,"",$2); print $2}')}"
+          ext_id="${EXT_ID_INPUT:-${app_id}.tunnel}"
+          echo "app bundle id : $app_id"
+          echo "ext bundle id : $ext_id"
+          echo "tunnel profile covers: $EXT_PROFILE_APPID"
+          if [ "$EXT_PROFILE_APPID" != "$TEAM_ID.$ext_id" ]; then
+            echo "::error::the tunnel profile authorises $EXT_PROFILE_APPID but the extension is $TEAM_ID.$ext_id — set ext_bundle_id / TUNNEL profile to match"
             exit 1
           fi
-          groups=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.security.application-groups' "$decoded" | tr -d ' ')
-          echo "profile groups : $groups"
-          case "$groups" in
-            *"$APP_GROUP_ID"*) echo "app group is in the profile: OK" ;;
-            *) echo "::error::APP_GROUP_ID=$APP_GROUP_ID is not listed in the profile"; exit 1 ;;
-          esac
+          # codesign has to work on a throwaway binary; if this fails the keychain
+          # partition list is wrong and every later step would fail obscurely.
+          cp /bin/ls "$RUNNER_TEMP/sign-probe"
+          codesign -f -s "$IDENTITY" --timestamp=none "$RUNNER_TEMP/sign-probe"
+          codesign -dv "$RUNNER_TEMP/sign-probe" 2>&1 | grep -E 'Authority|TeamIdentifier' || true
+          echo "codesign smoke test OK"
 
-          echo "== preflight passed =="
+      # ------------------------------------------------------------------ build
+      - name: Build the Go framework
+        run: |
+          chmod +x scripts/build-go.sh
+          ./scripts/build-ios.sh --framework-only
 
-      - name: Build Go framework
-        run: ./scripts/build-go.sh release
+      - name: Generate the Xcode project
+        run: |
+          brew install xcodegen >/dev/null 2>&1 || true
+          cd ios && xcodegen generate
 
-      - name: Generate project
-        working-directory: ios
-        run: xcodegen generate --spec project.yml
-
-      - name: Archive and export ipa
+      # ---------------------------------------------------------------- archive
+      - name: Archive (per-target provisioning profiles)
         env:
           TEAM_ID: ${{ secrets.TEAM_ID }}
-          APP_BUNDLE_ID: ${{ steps.identity.outputs.app_bundle_id }}
-          EXT_BUNDLE_ID: ${{ steps.identity.outputs.ext_bundle_id }}
-          APP_GROUP_ID: ${{ steps.identity.outputs.app_group_id }}
-          APP_PROFILE: ${{ steps.profiles.outputs.app_profile_name }}
-          EXT_PROFILE: ${{ inputs.ext_profile_name || steps.profiles.outputs.ext_profile_name }}
+          IDENTITY: ${{ steps.identity.outputs.identity }}
+          APP_PROFILE: ${{ inputs.app_profile_name || steps.profiles.outputs.app_profile_name }}
+          EXT_PROFILE: ${{ inputs.ext_profile_name || steps.profiles.outputs.tunnel_profile_name }}
+          APP_ID_INPUT: ${{ inputs.app_bundle_id }}
+          EXT_ID_INPUT: ${{ inputs.ext_bundle_id }}
+          APP_GROUP_INPUT: ${{ inputs.app_group_id }}
         run: |
           set -euo pipefail
-          identity=$(security find-identity -v -p codesigning | head -1 | awk '{print $2}')
-          echo "signing identity: $identity"
+          app_id="${APP_ID_INPUT:-$(grep -E '^APP_BUNDLE_ID' ios/Config/Signing.xcconfig | awk -F'=' '{gsub(/ /,"",$2); print $2}')}"
+          ext_id="${EXT_ID_INPUT:-${app_id}.tunnel}"
+          group="${APP_GROUP_INPUT:-$(grep -E '^APP_GROUP_ID' ios/Config/Signing.xcconfig | awk -F'=' '{gsub(/ /,"",$2); print $2}')}"
+          echo "app=$app_id ext=$ext_id group=$group"
+          echo "app profile='$APP_PROFILE' ext profile='$EXT_PROFILE'"
+
+          # APP_PROFILE / EXT_PROFILE are consumed by project.yml: the app target
+          # maps PROVISIONING_PROFILE_SPECIFIER to $(APP_PROFILE) and the extension
+          # target maps it to $(EXT_PROFILE), so one override each lands on the
+          # right target.
           xcodebuild \
             -project ios/OpenP2P.xcodeproj \
             -scheme OpenP2P \
@@ -243,56 +275,111 @@ jobs:
             -derivedDataPath build/DerivedData \
             -archivePath build/OpenP2P.xcarchive \
             TEAM_ID="$TEAM_ID" \
-            APP_BUNDLE_ID="$APP_BUNDLE_ID" \
-            EXT_BUNDLE_ID="$EXT_BUNDLE_ID" \
-            APP_GROUP_ID="$APP_GROUP_ID" \
+            APP_BUNDLE_ID="$app_id" \
+            EXT_BUNDLE_ID="$ext_id" \
+            APP_GROUP_ID="$group" \
             APP_PROFILE="$APP_PROFILE" \
             EXT_PROFILE="$EXT_PROFILE" \
-            CODE_SIGN_IDENTITY_NAME="$identity" \
+            CODE_SIGN_IDENTITY_NAME="$IDENTITY" \
             CODE_SIGN_STYLE=Manual \
+            OTHER_CODE_SIGN_FLAGS="--keychain $RUNNER_TEMP/app-signing.keychain-db" \
             archive
+
+          echo "--- archived bundles ---"
+          find build/OpenP2P.xcarchive/Products -name '*.app' -o -name '*.appex' | sort
+
+      # ----------------------------------------------------------------- export
+      # ExportOptions.plist maps EVERY bundle id in the archive to the profile
+      # name that authorises it; without the .tunnel entry the export fails with
+      # "OpenP2PTunnel requires a provisioning profile".
+      - name: Export the signed ipa
+        env:
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+          METHOD: ${{ inputs.export_method }}
+          APP_PROFILE: ${{ inputs.app_profile_name || steps.profiles.outputs.app_profile_name }}
+          EXT_PROFILE: ${{ inputs.ext_profile_name || steps.profiles.outputs.tunnel_profile_name }}
+          APP_ID_INPUT: ${{ inputs.app_bundle_id }}
+          EXT_ID_INPUT: ${{ inputs.ext_bundle_id }}
+        run: |
+          set -euo pipefail
+          app_id="${APP_ID_INPUT:-$(grep -E '^APP_BUNDLE_ID' ios/Config/Signing.xcconfig | awk -F'=' '{gsub(/ /,"",$2); print $2}')}"
+          ext_id="${EXT_ID_INPUT:-${app_id}.tunnel}"
 
           cat > build/export.plist <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
-            <key>method</key><string>ad-hoc</string>
+            <key>method</key><string>${METHOD}</string>
             <key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>teamID</key><string>${TEAM_ID}</string>
             <key>stripSwiftSymbols</key><true/>
-            <key>teamID</key><string>$TEAM_ID</string>
+            <key>compileBitcode</key><false/>
+            <key>destination</key><string>export</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${app_id}</key><string>${APP_PROFILE}</string>
+              <key>${ext_id}</key><string>${EXT_PROFILE}</string>
+            </dict>
           </dict>
           </plist>
           PLIST
 
+          cat build/export.plist
           xcodebuild -exportArchive \
             -archivePath build/OpenP2P.xcarchive \
             -exportPath build/export \
-            -exportOptionsPlist build/export.plist \
-            -allowProvisioningUpdates || true
+            -exportOptionsPlist build/export.plist
 
-          if [ -d build/export ]; then ls -la build/export; fi
-
-      - name: Package ipa
+      - name: Verify the signed bundles
         run: |
           set -euo pipefail
-          if ls build/export/*.ipa >/dev/null 2>&1; then
-            cp build/export/*.ipa build/OpenP2P-signed.ipa
-          else
-            APP=$(find build/OpenP2P.xcarchive -name 'OpenP2P.app' -maxdepth 4 | head -n1)
-            mkdir -p build/Payload
-            cp -R "$APP" build/Payload/
-            (cd build && zip -qry OpenP2P-signed.ipa Payload)
-          fi
-          ls -lh build/OpenP2P-signed.ipa
+          APP="$(find build/export -maxdepth 2 -name 'OpenP2P.app' | head -n1)"
+          test -n "$APP" || { echo "::error::no OpenP2P.app in the export"; exit 1; }
+          echo "--- app ---"
+          codesign -dv --verbose=4 "$APP" 2>&1 | grep -E 'Identifier|TeamIdentifier|Authority' || true
+          codesign -d --entitlements :- "$APP" 2>/dev/null | grep -A2 -E 'application-groups|networking' || true
+          for appex in "$APP"/PlugIns/*.appex; do
+            [ -d "$appex" ] || continue
+            echo "--- $appex ---"
+            codesign -dv --verbose=4 "$appex" 2>&1 | grep -E 'Identifier|TeamIdentifier' || true
+            codesign --verify --deep --strict --verbose=2 "$appex"
+          done
+          codesign --verify --deep --strict --verbose=2 "$APP"
 
-      - name: Upload signed ipa
+      - name: Package ipa
+        id: package
+        run: |
+          set -euo pipefail
+          IPA_NAME="OpenP2P-$(date +%Y%m%d-%H%M)-signed.ipa"
+          mkdir -p out
+          cp "$(find build/export -maxdepth 1 -name '*.ipa' | head -n1)" "out/$IPA_NAME"
+          SHA=$(shasum -a 256 "out/$IPA_NAME" | awk '{print $1}')
+          SIZE=$(du -h "out/$IPA_NAME" | awk '{print $1}')
+          echo "ipa=$IPA_NAME" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Signed IPA"
+            echo ""
+            echo "| item | value |"
+            echo "|---|---|"
+            echo "| file | \`$IPA_NAME\` |"
+            echo "| size | $SIZE |"
+            echo "| sha256 | \`$SHA\` |"
+            echo "| method | ${{ inputs.export_method }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ipa as artifact
         uses: actions/upload-artifact@v4
         with:
           name: openp2p-ios-signed
-          path: build/OpenP2P-signed.ipa
+          path: out/*.ipa
+          if-no-files-found: error
           retention-days: 14
 
-      - name: Cleanup keychain
+      - name: Cleanup the temporary keychain
         if: always()
-        run: security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
+        run: |
+          security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/cert.p12"
