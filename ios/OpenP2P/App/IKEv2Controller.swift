@@ -123,7 +123,7 @@ final class IKEv2Controller: NSObject, ObservableObject {
             proto.useExtendedAuthentication = false
             proto.disconnectOnSleep = false
             proto.deadPeerDetectionRate = .medium
-            proto.mtu = NSNumber(value: max(1200, min(settings.mtu, 1500)))
+            proto.mtu = max(1200, min(settings.mtu, 1500))
 
             manager.protocolConfiguration = proto
             manager.localizedDescription = "OpenP2P IKEv2"
