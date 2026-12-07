@@ -173,7 +173,7 @@ final class AppModel: ObservableObject {
             if ikev2.status != lastIKEv2Status {
                 lastIKEv2Status = ikev2.status
                 noteIKEv2("status -> \(ikev2.statusLabel)")
-                if !ikev2.stateError.isEmpty { noteIKEv2("core error: \(ikev2.stateError)") }
+                if let error = ikev2.lastError, !error.isEmpty { noteIKEv2("error: \(error)") }
             }
             return
         }
@@ -339,7 +339,7 @@ final class AppModel: ObservableObject {
             queue.async {
                 let result = withUnsafePointer(to: &addr) { ptr -> Bool in
                     ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                        connect(socketFD, sa, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                        Darwin.connect(socketFD, sa, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
                     }
                 }
                 close(socketFD)
