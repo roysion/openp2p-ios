@@ -277,16 +277,37 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 12) {
             SectionHeader(title: L10n.s("运行模式", "Run mode"), trailing: nil)
 
-            Picker("", selection: $runModeDraft) {
-                ForEach(AppModel.RunMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
+            if BuildVariant.hasTunnelExtension {
+                Picker("", selection: $runModeDraft) {
+                    ForEach(AppModel.RunMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
                 }
-            }
-            .pickerStyle(.inline)
-            .labelsHidden()
-            .onChange(of: runModeDraft) { newValue in
-                guard newValue != model.runMode else { return }
-                Task { await model.setRunMode(newValue) }
+                .pickerStyle(.inline)
+                .labelsHidden()
+                .onChange(of: runModeDraft) { newValue in
+                    guard newValue != model.runMode else { return }
+                    Task { await model.setRunMode(newValue) }
+                }
+            } else {
+                // This package has no PlugIns/*.appex — offering VPN mode would
+                // just install a VPN profile that can never start.
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle.fill").foregroundStyle(Theme.relay)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(AppModel.RunMode.forward.title)
+                            .font(.system(size: 14, weight: .semibold))
+                        Text(BuildVariant.description)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.45))
+                    }
+                    Spacer()
+                }
+                Text(L10n.s("这个包不含隧道扩展，只能用仅转发模式；VPN 模式（组网）需要另一份带扩展的包，并在签名时提供两份描述文件。",
+                            "This package has no tunnel extension, so only forward-only works. VPN mode needs the full build signed with two profiles."))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.35))
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Text(runModeDraft.detail)

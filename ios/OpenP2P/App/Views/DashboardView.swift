@@ -100,6 +100,16 @@ struct DashboardView: View {
                 Spacer()
             }
 
+            if model.runMode == .forward, !snapshot.virtualIP.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 9))
+                    Text(L10n.s("仅显示：此模式没有隧道，虚拟 IP 不可达", "Display only: no tunnel in this mode"))
+                        .font(.system(size: 10))
+                }
+                .foregroundStyle(Theme.relay.opacity(0.9))
+            }
+
             if let v6 = snapshot.virtualIPv6, !v6.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "globe")

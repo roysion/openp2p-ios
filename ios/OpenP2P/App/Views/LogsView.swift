@@ -5,6 +5,7 @@ struct LogsView: View {
     @EnvironmentObject private var model: AppModel
     @State private var loading = false
     @State private var autoScroll = true
+    @State private var exportURL: URL?
 
     private var lines: [String] {
         model.logText
@@ -26,12 +27,21 @@ struct LogsView: View {
             .navigationTitle(L10n.s("日志", "Logs"))
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    ShareLink(item: model.logText.isEmpty ? "打开连接后才有日志" : model.logText) {
-                        Image(systemName: "square.and.arrow.up")
+                    if let url = exportURL {
+                        ShareLink(item: url) {
+                            Label(L10n.s("分享 txt", "Share .txt"), systemImage: "square.and.arrow.up")
+                        }
+                    } else {
+                        Button {
+                            Task { exportURL = await model.exportLogFile() }
+                        } label: {
+                            Label(L10n.s("导出 txt", "Export .txt"), systemImage: "doc.badge.arrow.up")
+                        }
                     }
                 }
             }
             .task { await refresh() }
+            .onChange(of: model.logText) { _ in exportURL = nil }
         }
     }
 

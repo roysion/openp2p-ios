@@ -62,6 +62,9 @@ final class AppModel: ObservableObject {
     @Published var toast: String?
     /// True while a start is in flight, so the button cannot fire twice.
     @Published private(set) var connecting = false
+    /// False until the first profile load finishes; RootView shows a light
+    /// launch screen meanwhile instead of blocking the first frame.
+    @Published private(set) var ready = false
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var cancellables: Set<AnyCancellable> = []
     /// On-demand rule set, mirrored from the App Group so the UI can edit it.
@@ -83,13 +86,11 @@ final class AppModel: ObservableObject {
     private var lastCounters: (rx: Int64, tx: Int64, uptime: Int64)?
 
     init() {
-        runMode = RunMode(rawValue: UserDefaults.standard.string(forKey: AppModel.runModeKey) ?? "") ?? .vpn
+        // A build without the extension can only run in forward mode; picking
+        // VPN there means "install a VPN profile that can never start".
+        let storedMode = RunMode(rawValue: UserDefaults.standard.string(forKey: AppModel.runModeKey) ?? "") ?? .vpn
+        runMode = (BuildVariant.hasTunnelExtension || storedMode == .forward) ? storedMode : .forward
         biometricsRequired = UserDefaults.standard.bool(forKey: AppModel.biometricsKey)
-        onDemand = OnDemandConfig.load()
-        store.load()
-        profiles = store.profiles
-        activeProfile = store.active
-        loadDesiredForwards()
         statusCancellable = tunnel.$status
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
@@ -114,6 +115,17 @@ final class AppModel: ObservableObject {
     // MARK: - Lifecycle
 
     private func bootstrap() async {
+        // Heavy work happens here, after the first frame is on screen.
+        store.load()
+        profiles = store.profiles
+        activeProfile = store.active
+        loadDesiredForwards()
+        onDemand = OnDemandConfig.load()
+        if !BuildVariant.hasTunnelExtension, runMode == .vpn {
+            runMode = .forward
+        }
+        ready = true
+
         await tunnel.refresh()
         await refreshApps()
     }
@@ -659,6 +671,23 @@ final class AppModel: ObservableObject {
         try? handle.seek(toOffset: offset)
         let data = (try? handle.readToEnd()) ?? Data()
         logText = String(decoding: data, as: UTF8.self)
+    }
+
+    /// Writes the current log to a .txt file and returns its URL for sharing.
+    func exportLogFile() async -> URL? {
+        await loadLog()
+        guard !logText.isEmpty else { return nil }
+        let stamp = ISO8601DateFormatter().string(from: Date())
+            .replacingOccurrences(of: ":", with: "-")
+        let name = "openp2p-log-\(stamp).txt"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        do {
+            try logText.write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch {
+            show(error.localizedDescription)
+            return nil
+        }
     }
 
     // MARK: - Helpers
