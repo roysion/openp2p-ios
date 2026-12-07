@@ -105,13 +105,13 @@ final class ForwardCore {
         let request: [String: Any] = ["op": op, "args": args]
         guard let data = try? JSONSerialization.data(withJSONObject: request) else {
             lastError = "request encode failed"
-            return nil
+            return (false, nil)
         }
         let raw = IosapiCall(String(decoding: data, as: UTF8.self))
         guard let replyData = raw.data(using: .utf8),
               let reply = try? JSONSerialization.jsonObject(with: replyData) as? [String: Any] else {
             lastError = "bad reply: \(raw)"
-            return nil
+            return (false, nil)
         }
         guard reply["ok"] as? Bool == true else {
             lastError = reply["error"] as? String ?? "unknown error"
