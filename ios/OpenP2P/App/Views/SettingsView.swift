@@ -18,6 +18,7 @@ struct SettingsView: View {
     @State private var ikev2LocalID = ""
     @State private var ikev2PSK = ""
     @State private var ikev2MTU = "1400"
+    @FocusState private var keyboardFocused: Bool
     @State private var onDemandMode: OnDemandConfig.Mode = .off
     @State private var ssidDraft = ""
 
@@ -41,6 +42,8 @@ struct SettingsView: View {
                     .padding(.top, 8)
                     .padding(.bottom, 30)
                 }
+                .scrollDismissesKeyboard(.interactively)
+                .simultaneousGesture(TapGesture().onEnded { keyboardFocused = false })
             }
             .navigationTitle(L10n.s("设置", "Settings"))
             .sheet(item: $editingProfile) { profile in
@@ -355,6 +358,9 @@ struct SettingsView: View {
                     .foregroundStyle(.white.opacity(0.6))
                 SecureField("", text: $ikev2PSK,
                             prompt: Text("psk").foregroundColor(.white.opacity(0.25)))
+                    .focused($keyboardFocused)
+                    .submitLabel(.done)
+                    .onSubmit { keyboardFocused = false }
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .font(.system(size: 13, design: .monospaced))
@@ -379,8 +385,10 @@ struct SettingsView: View {
                     settings.remoteIdentifier = ikev2RemoteID.trimmingCharacters(in: .whitespaces)
                     settings.localIdentifier = ikev2LocalID.trimmingCharacters(in: .whitespaces)
                     settings.mtu = Int(ikev2MTU) ?? 1400
-                    model.saveIKEv2Settings(settings)
+                    // Order matters: the save persists whatever is in ikev2PSK.
                     model.ikev2PSK = ikev2PSK
+                    model.saveIKEv2Settings(settings)
+                    keyboardFocused = false
                     model.show(L10n.s("IKEv2 配置已保存", "IKEv2 settings saved"))
                 }
                 .font(.system(size: 12, weight: .semibold))
@@ -406,6 +414,9 @@ struct SettingsView: View {
                 .foregroundStyle(.white.opacity(0.6))
             TextField("", text: text,
                       prompt: Text(prompt).foregroundColor(.white.opacity(0.25)))
+                .focused($keyboardFocused)
+                .submitLabel(.done)
+                .onSubmit { keyboardFocused = false }
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .font(.system(size: 13, design: .monospaced))

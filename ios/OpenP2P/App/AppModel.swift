@@ -104,7 +104,10 @@ final class AppModel: ObservableObject {
         // A build without the extension can only run in forward mode; picking
         // VPN there means "install a VPN profile that can never start".
         let storedMode = RunMode(rawValue: UserDefaults.standard.string(forKey: AppModel.runModeKey) ?? "") ?? .vpn
-        runMode = (BuildVariant.hasTunnelExtension || storedMode == .forward) ? storedMode : .forward
+        // A package without the extension cannot run .vpn, but .ikev2 and .forward
+        // both work — keep whatever the user picked instead of resetting it.
+        let allowed: [RunMode] = BuildVariant.hasTunnelExtension ? RunMode.allCases : [.ikev2, .forward]
+        runMode = allowed.contains(storedMode) ? storedMode : .forward
         biometricsRequired = UserDefaults.standard.bool(forKey: AppModel.biometricsKey)
         statusCancellable = tunnel.$status
             .receive(on: RunLoop.main)
@@ -142,7 +145,9 @@ final class AppModel: ObservableObject {
         }
         ready = true
 
-        await tunnel.refresh()
+        if BuildVariant.hasTunnelExtension {
+            await tunnel.refresh()
+        }
         await refreshApps()
     }
 
@@ -177,7 +182,7 @@ final class AppModel: ObservableObject {
            let snap = AppGroup.read(StatusSnapshot.self, from: AppGroup.statusURL(profile.id)) {
             if snap != snapshot { apply(snapshot: snap) }
         }
-        if tunnel.isConnected {
+        if BuildVariant.hasTunnelExtension, tunnel.isConnected {
             await refreshApps()
         }
     }
@@ -305,13 +310,22 @@ final class AppModel: ObservableObject {
             return
         }
         ikev2Settings = settings
+        if let profile = activeProfile {
+            ikev2PSK = IKEv2Controller.loadPSKValue(account: profile.id.uuidString)
+        }
     }
 
     func saveIKEv2Settings(_ settings: IKEv2Controller.Settings) {
         ikev2Settings = settings
-        guard let url = ikev2SettingsURL,
-              let data = try? JSONEncoder().encode(settings) else { return }
-        try? data.write(to: url, options: .atomic)
+        if let url = ikev2SettingsURL,
+           let data = try? JSONEncoder().encode(settings) {
+            try? data.write(to: url, options: .atomic)
+        }
+        // Persist the key too: saving used to keep it in memory only, so the
+        // field came back empty after a restart.
+        if let profile = activeProfile, !ikev2PSK.isEmpty {
+            IKEv2Controller.savePSKValue(ikev2PSK, account: profile.id.uuidString)
+        }
     }
 
     private func saveDesiredForwards() {

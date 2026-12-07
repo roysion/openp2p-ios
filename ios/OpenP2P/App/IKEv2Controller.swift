@@ -36,6 +36,38 @@ final class IKEv2Controller: NSObject, ObservableObject {
 
     private var manager: NEVPNManager?
     private static let pskService = "cn.openp2p.ios.ikev2.psk"
+    private static let pskValueService = "cn.openp2p.ios.ikev2.psk.value"
+
+    /// Persists the PSK so it survives an app restart. Kept in the keychain
+    /// (AfterFirstUnlock, this device only) rather than a JSON file.
+    static func savePSKValue(_ psk: String, account: String) {
+        guard let data = psk.data(using: .utf8) else { return }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: pskValueService,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+        var add = query
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(add as CFDictionary, nil)
+    }
+
+    static func loadPSKValue(account: String) -> String {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: pskValueService,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data,
+              let psk = String(data: data, encoding: .utf8) else { return "" }
+        return psk
+    }
 
     var isConnected: Bool { status == .connected || status == .reasserting }
 
