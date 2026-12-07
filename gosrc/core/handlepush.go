@@ -188,7 +188,13 @@ func handlePush(subType uint16, msg []byte) error {
 		gConf.Forcev6 = (req.Forcev6 != 0)
 		gLog.i("set forcev6 to %v", gConf.Forcev6)
 		gConf.save()
-		os.Exit(0)
+		// The console edits a node by pushing this message; the desktop client
+		// exits so its daemon can restart. Inside an app / extension that would
+		// kill the host process, so mobile just keeps running with the new name
+		// and lets the user reconnect.
+		if !isMobile() {
+			os.Exit(0)
+		}
 	case MsgPushSwitchApp:
 		gLog.i("MsgPushSwitchApp")
 		app := AppInfo{}

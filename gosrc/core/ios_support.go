@@ -52,7 +52,7 @@ func IOSRun(baseDir, token string, shareBandwidth, logLevel int) error {
 		// config.json (and produced "dial tcp :27183" from a half-initialised
 		// network). Guard the whole start, not just the steady state.
 		iosRunMtx.Unlock()
-		return nil
+		return errors.New("core is already starting or running")
 	}
 	iosStarting = true
 	iosRunMtx.Unlock()

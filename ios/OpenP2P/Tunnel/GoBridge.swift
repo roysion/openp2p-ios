@@ -166,7 +166,7 @@ final class GoBridge {
     // MARK: - JSON envelope
 
     /// Returns the `result` payload of a successful command, or nil on error.
-    private func call(_ op: String, _ args: [String: Any] = [:]) -> Any? {
+    private func callResult(_ op: String, _ args: [String: Any] = [:]) -> (ok: Bool, value: Any?) {
         let request: [String: Any] = ["op": op, "args": args]
         guard let data = try? JSONSerialization.data(withJSONObject: request) else {
             lastError = "request encode failed"
@@ -180,14 +180,21 @@ final class GoBridge {
         }
         guard reply["ok"] as? Bool == true else {
             lastError = reply["error"] as? String ?? "unknown error"
-            return nil
+            return (false, nil)
         }
         lastError = nil
-        return reply["result"]
+        // A command like "run" replies {"ok":true} with no result at all; that is
+        // success, not failure. Treating a missing "result" as an error is what
+        // made the UI report "core start failed" while the core was actually up.
+        return (true, reply["result"])
+    }
+
+    private func call(_ op: String, _ args: [String: Any] = [:]) -> Any? {
+        callResult(op, args).value
     }
 
     private func callVoid(_ op: String, _ args: [String: Any] = [:]) -> Bool {
-        call(op, args) != nil
+        callResult(op, args).ok
     }
 
     private func decode<T: Decodable>(_ type: T.Type, from object: Any?) -> T? {

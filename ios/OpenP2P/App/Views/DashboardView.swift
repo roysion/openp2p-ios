@@ -117,7 +117,7 @@ struct DashboardView: View {
             Button {
                 Task {
                     busy = true
-                    if isConnected || model.tunnel.status == .connecting {
+                    if isConnected || model.tunnel.status == .connecting || model.connecting {
                         await model.disconnect()
                     } else {
                         await model.connect()
@@ -126,7 +126,7 @@ struct DashboardView: View {
                 }
             } label: {
                 HStack(spacing: 8) {
-                    if busy {
+                    if busy || model.connecting {
                         ProgressView().tint(.black)
                     } else {
                         Image(systemName: isConnected ? "stop.fill" : "bolt.fill")
@@ -139,7 +139,7 @@ struct DashboardView: View {
             .buttonStyle(PrimaryButtonStyle(tint: isConnected ? Color.white.opacity(0.12) : Theme.accent,
                                             filled: !isConnected))
             .foregroundStyle(isConnected ? Color.white : Color.black)
-            .disabled(busy)
+            .disabled(busy || model.connecting)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .glassCard(padding: 20)

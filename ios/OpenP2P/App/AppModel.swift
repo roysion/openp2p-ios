@@ -60,6 +60,10 @@ final class AppModel: ObservableObject {
         didSet { UserDefaults.standard.set(biometricsRequired, forKey: AppModel.biometricsKey) }
     }
     @Published var toast: String?
+    /// True while a start is in flight, so the button cannot fire twice.
+    @Published private(set) var connecting = false
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var cancellables: Set<AnyCancellable> = []
     /// On-demand rule set, mirrored from the App Group so the UI can edit it.
     @Published private(set) var onDemand: OnDemandConfig = OnDemandConfig.load()
 
@@ -92,6 +96,15 @@ final class AppModel: ObservableObject {
                 guard let self else { return }
                 Task { await self.refreshApps() }
             }
+        NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.beginBackgroundGrace() }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.endBackgroundGrace() }
+            .store(in: &cancellables)
+
         Task { await bootstrap() }
         startPolling()
     }
@@ -324,7 +337,9 @@ final class AppModel: ObservableObject {
     // MARK: - Tunnel
 
     func connect() async {
-        guard let profile = activeProfile else { return }
+        guard let profile = activeProfile, !connecting else { return }
+        connecting = true
+        defer { connecting = false }
 
         var context: LAContext?
         if biometricsRequired {
@@ -351,6 +366,22 @@ final class AppModel: ObservableObject {
         } catch {
             show(error.localizedDescription)
         }
+    }
+
+    /// Forward-only mode runs in this process, and iOS suspends the app right
+    /// after it goes to the background. A background task buys roughly 30 extra
+    /// seconds, which keeps a short app switch from dropping the tunnel.
+    private func beginBackgroundGrace() {
+        guard runMode == .forward, forwardCore.isRunning, backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "openp2p-forward") { [weak self] in
+            self?.endBackgroundGrace()
+        }
+    }
+
+    private func endBackgroundGrace() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
     }
 
     func disconnect() async {
