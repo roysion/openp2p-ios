@@ -326,28 +326,39 @@ final class AppModel: ObservableObject {
         gatewayTestResult = lines.joined(separator: "\n")
     }
 
+    /// Non-blocking connect with a hard timeout. A plain blocking connect can sit
+    /// for 75s on an unreachable address, which made the test button look frozen.
     private static func tcpProbe(host: String, port: UInt16, timeout: TimeInterval) async -> Bool {
         await withCheckedContinuation { continuation in
-            let queue = DispatchQueue(label: "tcp.probe")
-            let socketFD = socket(AF_INET, SOCK_STREAM, 0)
-            guard socketFD >= 0 else { continuation.resume(returning: false); return }
+            DispatchQueue.global(qos: .utility).async {
+                let fd = socket(AF_INET, SOCK_STREAM, 0)
+                guard fd >= 0 else { continuation.resume(returning: false); return }
+                defer { close(fd) }
 
-            var addr = sockaddr_in()
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = port.bigEndian
-            inet_pton(AF_INET, host, &addr.sin_addr)
+                let flags = fcntl(fd, F_GETFL, 0)
+                _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
 
-            var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
-            setsockopt(socketFD, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                var addr = sockaddr_in()
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_port = port.bigEndian
+                inet_pton(AF_INET, host, &addr.sin_addr)
 
-            queue.async {
-                let result = withUnsafePointer(to: &addr) { ptr -> Bool in
+                let rc = withUnsafePointer(to: &addr) { ptr -> Int32 in
                     ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                        Darwin.connect(socketFD, sa, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                        Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
                     }
                 }
-                close(socketFD)
-                continuation.resume(returning: result)
+                if rc == 0 { continuation.resume(returning: true); return }
+                guard errno == EINPROGRESS else { continuation.resume(returning: false); return }
+
+                var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                let ready = poll(&descriptor, 1, Int32(timeout * 1000))
+                guard ready > 0 else { continuation.resume(returning: false); return }
+
+                var socketError: Int32 = 0
+                var length = socklen_t(MemoryLayout<Int32>.size)
+                getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &length)
+                continuation.resume(returning: socketError == 0)
             }
         }
     }
