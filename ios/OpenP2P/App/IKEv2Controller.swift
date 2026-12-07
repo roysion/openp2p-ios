@@ -169,9 +169,30 @@ final class IKEv2Controller: NSObject, ObservableObject {
             status = manager.connection.status
             Log.app.info("IKEv2 connect requested for \(settings.server, privacy: .public)")
         } catch {
-            lastError = error.localizedDescription
-            Log.app.error("IKEv2 connect failed: \(error.localizedDescription, privacy: .public)")
+            lastError = IKEv2Controller.describe(error)
+            Log.app.error("IKEv2 connect failed: \(lastError ?? "", privacy: .public)")
         }
+    }
+
+    /// NEVPNError codes are opaque; map the three that actually happen here.
+    static func describe(_ error: Error) -> String {
+        let ns = error as NSError
+        if ns.domain == NEVPNErrorDomain {
+            switch ns.code {
+            case NEVPNError.configurationInvalid.rawValue:
+                return L10n.s("VPN 配置无效（NEVPNError 1）：签名缺少 com.apple.developer.networking.vpn.api (allow-vpn)",
+                              "Invalid VPN configuration (NEVPNError 1): the signature lacks allow-vpn")
+            case NEVPNError.configurationDisabled.rawValue:
+                return L10n.s("VPN 配置被禁用（NEVPNError 2）：在系统设置 → VPN 里允许该配置，或重新安装 App",
+                              "VPN configuration disabled (NEVPNError 2)")
+            case NEVPNError.connectionFailed.rawValue:
+                return L10n.s("连接失败（NEVPNError 3）：网关未响应，检查服务器地址与 UDP 500/4500",
+                              "Connection failed (NEVPNError 3): gateway did not answer")
+            default:
+                break
+            }
+        }
+        return "\(ns.domain) \(ns.code): \(ns.localizedDescription)"
     }
 
     func disconnect() async {

@@ -40,8 +40,8 @@ final class AppModel: ObservableObject {
 
         var title: String {
             switch self {
-            case .vpn: return L10n.s("扩展组网（两份描述文件）", "Extension tunnel (two profiles)")
-            case .ikev2: return L10n.s("IKEv2 系统 VPN（一份描述文件）", "IKEv2 system VPN (one profile)")
+            case .vpn: return L10n.s("扩展组网（真 P2P）", "Extension tunnel (true P2P)")
+            case .ikev2: return L10n.s("IKEv2 系统 VPN", "IKEv2 system VPN")
             case .forward: return L10n.s("仅转发（无 VPN 权限）", "Forward-only (no VPN)")
             }
         }
@@ -49,7 +49,7 @@ final class AppModel: ObservableObject {
         var detail: String {
             switch self {
             case .vpn:
-                return L10n.s("核心跑在 Network Extension 里，真 P2P 组网，后台常驻；需要主 App 与 .tunnel 两份描述文件",
+                return L10n.s("核心跑在 Network Extension 里，真 P2P 组网，后台常驻",
                               "Core in the Network Extension, true P2P, runs in background; needs two profiles")
             case .ikev2:
                 return L10n.s("用系统内置 IKEv2 连到一台网关，系统级 VPN、后台常驻；流量经网关转发，需要一台端点",
@@ -92,6 +92,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var ikev2Events: [String] = []
     @Published private(set) var gatewayTestResult: String?
     private var lastIKEv2Status: NEVPNStatus = .invalid
+    private var ikev2ConnectStartedAt: Date?
     /// Forwards the user wants, persisted independently of the core. The core
     /// refuses to write config.json before it has a token, so anything added
     /// while it is stopped would otherwise be lost.
@@ -175,9 +176,27 @@ final class AppModel: ObservableObject {
         if runMode == .ikev2 {
             await ikev2.refresh()
             if ikev2.status != lastIKEv2Status {
+                let previous = lastIKEv2Status
                 lastIKEv2Status = ikev2.status
                 noteIKEv2("status -> \(ikev2.statusLabel)")
                 if let error = ikev2.lastError, !error.isEmpty { noteIKEv2("error: \(error)") }
+
+                // A tunnel that comes up and dies within a few seconds is the
+                // classic signature of an app whose code signature does not carry
+                // com.apple.developer.networking.vpn.api. Say so instead of
+                // leaving the user with a card that just blinks.
+                if ikev2.status == .disconnected,
+                   let started = ikev2ConnectStartedAt,
+                   Date().timeIntervalSince(started) < 10,
+                   previous == .connecting || previous == .connected || previous == .invalid {
+                    let hint = (ikev2.lastError?.isEmpty == false)
+                        ? ikev2.lastError!
+                        : L10n.s("系统在 10 秒内断开了隧道。最常见原因：签名时没有保留 com.apple.developer.networking.vpn.api (allow-vpn) 这条 entitlement。用 codesign -d --entitlements - 检查签名后的 App。",
+                                 "iOS dropped the tunnel within 10s. Most likely the signature lacks com.apple.developer.networking.vpn.api (allow-vpn).")
+                    noteIKEv2("dropped: \(hint)")
+                    show(hint)
+                    ikev2ConnectStartedAt = nil
+                }
             }
             return
         }
@@ -508,6 +527,8 @@ final class AppModel: ObservableObject {
                 return
             }
             noteIKEv2("connect -> \(ikev2Settings.server) remoteID=\(ikev2Settings.remoteIdentifier)")
+            ikev2ConnectStartedAt = Date()
+            lastIKEv2Status = .invalid
             await ikev2.connect(settings: ikev2Settings, psk: psk)
             if let error = ikev2.lastError {
                 noteIKEv2("error: \(error)")
