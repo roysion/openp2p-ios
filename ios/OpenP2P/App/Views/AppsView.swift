@@ -23,7 +23,16 @@ struct AppsView: View {
                 } else {
                     List {
                         Section {
-                            ForEach(model.apps) { app in
+                            if model.runMode == .ikev2 {
+                        Text(L10n.s("IKEv2 模式下本机不运行核心，这些转发规则不会生效；需要端口转发请切到「仅转发」或「扩展组网」模式。",
+                                    "In IKEv2 mode no core runs on the phone, so these forwards are inactive. Use forward-only or extension mode for port forwarding."))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.4))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 4)
+                            .padding(.bottom, 4)
+                    }
+                    ForEach(model.apps) { app in
                                 row(app)
                                     .listRowBackground(Color.clear)
                                     .listRowSeparator(.hidden)

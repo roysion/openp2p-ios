@@ -47,7 +47,11 @@ struct RootView: View {
         Group {
             if !model.ready {
                 LaunchView()
-            } else if let profile = model.activeProfile, profile.isConfigured {
+            } else if let profile = model.activeProfile,
+                      profile.isConfigured || model.runMode == .ikev2 {
+                // IKEv2 does not need an openp2p token at all: the tunnel is the
+                // system's, the gateway is the SDWAN member. Do not trap a
+                // gateway-only user on the token setup screen.
                 main
             } else {
                 NavigationStack {

@@ -153,6 +153,10 @@ final class AppModel: ObservableObject {
         if BuildVariant.hasTunnelExtension {
             await tunnel.refresh()
         }
+        if runMode == .ikev2 {
+            await ikev2.refresh()
+            lastIKEv2Status = ikev2.status
+        }
         await refreshApps()
     }
 
@@ -558,6 +562,7 @@ final class AppModel: ObservableObject {
         await ikev2.disconnect()
         forwardCore.stop()
         runMode = mode
+        if mode == .ikev2 { await ikev2.refresh() }
         snapshot = .empty
         apps = offlineApps()
         show(mode == .forward

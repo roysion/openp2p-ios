@@ -58,6 +58,13 @@ struct DashboardView: View {
     }
 
     private var statusColor: Color {
+        if model.runMode == .ikev2 {
+            switch model.ikev2.status {
+            case .connected: return Theme.online
+            case .connecting, .reasserting, .disconnecting: return Theme.relay
+            default: return Theme.offline
+            }
+        }
         switch model.tunnel.status {
         case .connected: return Theme.online
         case .connecting, .reasserting: return Theme.relay
@@ -95,6 +102,15 @@ struct DashboardView: View {
                 row(L10n.s("Remote ID", "Remote ID"), model.ikev2Settings.remoteIdentifier.isEmpty ? "—" : model.ikev2Settings.remoteIdentifier)
                 row(L10n.s("下发网段", "Routed subnet"), "10.2.3.0/24")
                 row("MTU", "\(model.ikev2Settings.mtu)")
+            }
+
+            connectButton
+
+            if let error = model.ikev2.lastError, !error.isEmpty {
+                Text(error)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.offline)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Button {
@@ -206,35 +222,41 @@ struct DashboardView: View {
                 .foregroundStyle(Theme.accentSoft.opacity(0.9))
             }
 
-            Button {
-                Task {
-                    busy = true
-                    if isConnected || model.tunnel.status == .connecting || model.connecting {
-                        await model.disconnect()
-                    } else {
-                        await model.connect()
-                    }
-                    busy = false
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    if busy || model.connecting {
-                        ProgressView().tint(.black)
-                    } else {
-                        Image(systemName: isConnected ? "stop.fill" : "bolt.fill")
-                    }
-                    Text(isConnected
-                         ? L10n.s("断开连接", "Disconnect")
-                         : L10n.s("开启连接", "Connect"))
-                }
-            }
-            .buttonStyle(PrimaryButtonStyle(tint: isConnected ? Color.white.opacity(0.12) : Theme.accent,
-                                            filled: !isConnected))
-            .foregroundStyle(isConnected ? Color.white : Color.black)
-            .disabled(busy || model.connecting)
+            connectButton
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .glassCard(padding: 20)
+    }
+
+    /// One connect button for every mode. It used to live inside `hero`, so
+    /// replacing the hero in IKEv2 mode removed the only way to connect.
+    private var connectButton: some View {
+        Button {
+            Task {
+                busy = true
+                if isConnected || model.connecting {
+                    await model.disconnect()
+                } else {
+                    await model.connect()
+                }
+                busy = false
+            }
+        } label: {
+            HStack(spacing: 8) {
+                if busy || model.connecting {
+                    ProgressView().tint(isConnected ? .white : .black)
+                } else {
+                    Image(systemName: isConnected ? "stop.fill" : "bolt.fill")
+                }
+                Text(isConnected
+                     ? L10n.s("断开连接", "Disconnect")
+                     : L10n.s("开启连接", "Connect"))
+            }
+        }
+        .buttonStyle(PrimaryButtonStyle(tint: isConnected ? Color.white.opacity(0.12) : Theme.accent,
+                                        filled: !isConnected))
+        .foregroundStyle(isConnected ? Color.white : Color.black)
+        .disabled(busy || model.connecting)
     }
 
     // MARK: - Stats
