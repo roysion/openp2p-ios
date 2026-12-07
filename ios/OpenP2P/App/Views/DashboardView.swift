@@ -21,11 +21,15 @@ struct DashboardView: View {
                                  L10n.s("核心跑在 App 进程内：端口转发可用，SDWAN 组网（虚拟 IP、访问对端内网）需要 Network Extension。App 进入后台会被系统挂起，长连接会断。",
                                         "The core runs inside the app: forwards work, SDWAN routing needs a Network Extension. iOS suspends the app in the background, so long-lived connections drop."))
                         }
-                        hero
-                        TrafficCard()
-                        stats
-                        if !snapshot.peers.isEmpty {
-                            members
+                        if model.runMode == .ikev2 {
+                            ikev2Card
+                        } else {
+                            hero
+                            TrafficCard()
+                            stats
+                            if !snapshot.peers.isEmpty {
+                                members
+                            }
                         }
                         if snapshot.netName.isEmpty && isConnected {
                             hint(L10n.s("尚未加入 SDWAN 网络",
@@ -59,6 +63,84 @@ struct DashboardView: View {
         case .connecting, .reasserting: return Theme.relay
         case .disconnecting: return Theme.relay
         default: return Theme.offline
+        }
+    }
+
+    // MARK: - IKEv2 card
+    //
+    // In this mode the openp2p core is not running on the phone at all: iOS runs
+    // the IKEv2 tunnel and the gateway forwards into the SDWAN. Rates, peers and
+    // core logs therefore have no source here, which is what the empty cards were
+    // showing. This card reports the tunnel instead, and offers a real
+    // reachability test through it.
+
+    private var ikev2Card: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(model.ikev2.isConnected ? Theme.online : Color.white.opacity(0.25))
+                    .frame(width: 8, height: 8)
+                Text(model.ikev2.statusLabel)
+                    .font(.system(size: 15, weight: .semibold))
+                Spacer()
+                Text("IKEv2")
+                    .font(.system(size: 10, weight: .bold))
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(Capsule().fill(Color.white.opacity(0.08)))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+
+            VStack(spacing: 8) {
+                row(L10n.s("网关", "Gateway"), model.ikev2Settings.server.isEmpty ? "—" : model.ikev2Settings.server)
+                row(L10n.s("Remote ID", "Remote ID"), model.ikev2Settings.remoteIdentifier.isEmpty ? "—" : model.ikev2Settings.remoteIdentifier)
+                row(L10n.s("下发网段", "Routed subnet"), "10.2.3.0/24")
+                row("MTU", "\(model.ikev2Settings.mtu)")
+            }
+
+            Button {
+                Task {
+                    busy = true
+                    await model.testGateway()
+                    busy = false
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    if busy { ProgressView().tint(Theme.accent) }
+                    Text(L10n.s("测试到 10.2.3.12 的连通性", "Test reachability to 10.2.3.12"))
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Theme.accent.opacity(0.14)))
+                .foregroundStyle(Theme.accent)
+            }
+            .disabled(busy)
+
+            if let result = model.gatewayTestResult {
+                Text(result)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text(L10n.s("该模式由系统内置 IKEv2 建立隧道，手机本地不运行 openp2p 核心，所以速率、成员、核心日志在这里没有数据源；需要这些请用「扩展组网」模式。本模式只有 10.2.3.0/24 走隧道，上网流量仍然直连。",
+                        "iOS runs this tunnel itself and no openp2p core runs on the phone, so rates, peers and core logs have no source here. Only 10.2.3.0/24 is routed into the tunnel."))
+                .font(.system(size: 10))
+                .foregroundStyle(.white.opacity(0.35))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .glassCard(padding: 16)
+    }
+
+    private func row(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title).font(.system(size: 11)).foregroundStyle(.white.opacity(0.45))
+            Spacer()
+            Text(value)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.8))
+                .lineLimit(1)
+                .truncationMode(.middle)
         }
     }
 

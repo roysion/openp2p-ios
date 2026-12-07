@@ -87,6 +87,11 @@ final class AppModel: ObservableObject {
     /// Pre-shared key typed by the user; handed to the controller which stores a
     /// keychain reference, never plain text in a file.
     @Published var ikev2PSK = ""
+    /// Event log for IKEv2 mode. The core is not running here, so the core log
+    /// page had nothing to show; this keeps what the app itself observed.
+    @Published private(set) var ikev2Events: [String] = []
+    @Published private(set) var gatewayTestResult: String?
+    private var lastIKEv2Status: NEVPNStatus = .invalid
     /// Forwards the user wants, persisted independently of the core. The core
     /// refuses to write config.json before it has a token, so anything added
     /// while it is stopped would otherwise be lost.
@@ -165,6 +170,11 @@ final class AppModel: ObservableObject {
     private func tick() async {
         if runMode == .ikev2 {
             await ikev2.refresh()
+            if ikev2.status != lastIKEv2Status {
+                lastIKEv2Status = ikev2.status
+                noteIKEv2("status -> \(ikev2.statusLabel)")
+                if !ikev2.stateError.isEmpty { noteIKEv2("core error: \(ikev2.stateError)") }
+            }
             return
         }
         if runMode == .forward {
@@ -278,6 +288,62 @@ final class AppModel: ObservableObject {
             if tunnel.isConnected {
                 await tunnel.disconnect()
                 await connect()
+            }
+        }
+    }
+
+    // MARK: - IKEv2 event log
+
+    private func noteIKEv2(_ text: String) {
+        let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+        ikev2Events.append("[\(stamp)] \(text)")
+        if ikev2Events.count > 300 { ikev2Events.removeFirst(ikev2Events.count - 300) }
+    }
+
+    /// Tries a TCP handshake to a peer inside the SDWAN through the tunnel.
+    /// ICMP needs root, so this is the honest test an app can run.
+    func testGateway(host: String = "10.2.3.12", ports: [UInt16] = [445, 22, 80, 443]) async {
+        guard ikev2.isConnected else {
+            gatewayTestResult = L10n.s("未连接：先点开启，等状态变成「IKEv2 已连接」",
+                                       "Not connected — connect first")
+            return
+        }
+        gatewayTestResult = L10n.s("测试中…", "testing…")
+        noteIKEv2("reachability test -> \(host) \(ports)")
+        var lines: [String] = []
+        for port in ports {
+            let started = Date()
+            let ok = await Self.tcpProbe(host: host, port: port, timeout: 3)
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            lines.append("\(host):\(port)  \(ok ? "OK" : "timeout")  \(ms)ms")
+            noteIKEv2("probe \(host):\(port) -> \(ok ? "ok" : "fail") \(ms)ms")
+            if ok { break }   // one open port is proof enough
+        }
+        gatewayTestResult = lines.joined(separator: "\n")
+    }
+
+    private static func tcpProbe(host: String, port: UInt16, timeout: TimeInterval) async -> Bool {
+        await withCheckedContinuation { continuation in
+            let queue = DispatchQueue(label: "tcp.probe")
+            let socketFD = socket(AF_INET, SOCK_STREAM, 0)
+            guard socketFD >= 0 else { continuation.resume(returning: false); return }
+
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            inet_pton(AF_INET, host, &addr.sin_addr)
+
+            var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
+            setsockopt(socketFD, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            queue.async {
+                let result = withUnsafePointer(to: &addr) { ptr -> Bool in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        connect(socketFD, sa, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                    }
+                }
+                close(socketFD)
+                continuation.resume(returning: result)
             }
         }
     }
@@ -426,8 +492,14 @@ final class AppModel: ObservableObject {
                 show(L10n.s("请先在设置里填写 IKEv2 预共享密钥", "Enter the IKEv2 pre-shared key in Settings first"))
                 return
             }
+            noteIKEv2("connect -> \(ikev2Settings.server) remoteID=\(ikev2Settings.remoteIdentifier)")
             await ikev2.connect(settings: ikev2Settings, psk: psk)
-            if let error = ikev2.lastError { show(error) }
+            if let error = ikev2.lastError {
+                noteIKEv2("error: \(error)")
+                show(error)
+            } else {
+                noteIKEv2("request accepted, status=\(ikev2.statusLabel)")
+            }
             return
         }
 
@@ -469,6 +541,7 @@ final class AppModel: ObservableObject {
             forwardCore.stop()
             apps = offlineApps()
         case .ikev2:
+            noteIKEv2("disconnect requested")
             await ikev2.disconnect()
         case .vpn:
             await tunnel.disconnect()
@@ -726,6 +799,12 @@ final class AppModel: ObservableObject {
     // MARK: - Logs
 
     func loadLog() async {
+        if runMode == .ikev2 {
+            logText = ikev2Events.isEmpty
+                ? L10n.s("（IKEv2 模式：本机不运行核心，这里显示 App 侧事件）", "(IKEv2 mode: app-side events)")
+                : ikev2Events.joined(separator: "\n")
+            return
+        }
         if runMode == .forward, forwardCore.isRunning {
             logText = forwardCore.logTail()
             return
