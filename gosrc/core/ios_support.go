@@ -26,6 +26,7 @@ import (
 
 var iosRunMtx sync.Mutex
 var iosRunning bool
+var iosStarting bool // a RunAsModule call is in flight
 var iosLastErr string
 
 // IOSVersion returns the core version string.
@@ -46,10 +47,14 @@ func IOSMTU() int {
 // while the websocket stays alive.
 func IOSRun(baseDir, token string, shareBandwidth, logLevel int) error {
 	iosRunMtx.Lock()
-	if iosRunning {
+	if iosRunning || iosStarting {
+		// Repeated taps used to spawn several cores that then fought over
+		// config.json (and produced "dial tcp :27183" from a half-initialised
+		// network). Guard the whole start, not just the steady state.
 		iosRunMtx.Unlock()
 		return nil
 	}
+	iosStarting = true
 	iosRunMtx.Unlock()
 
 	if baseDir == "" {
@@ -63,15 +68,15 @@ func IOSRun(baseDir, token string, shareBandwidth, logLevel int) error {
 
 	go func() {
 		n := RunAsModule(baseDir, token, shareBandwidth, logLevel)
+		iosRunMtx.Lock()
+		iosStarting = false
 		if n == nil {
-			iosRunMtx.Lock()
 			iosLastErr = "login failed: check token / network"
 			iosRunning = false
 			iosRunMtx.Unlock()
-			gLog.e("IOSRun: RunAsModule returned nil")
+			gLog.e("IOSRun: RunAsModule returned nil (login failed)")
 			return
 		}
-		iosRunMtx.Lock()
 		iosRunning = true
 		iosLastErr = ""
 		iosRunMtx.Unlock()
@@ -101,6 +106,7 @@ func IOSRun(baseDir, token string, shareBandwidth, logLevel int) error {
 func IOSStop() {
 	iosRunMtx.Lock()
 	iosRunning = false
+	iosStarting = false
 	iosRunMtx.Unlock()
 	StopIOSTun()
 	if GNetwork != nil {

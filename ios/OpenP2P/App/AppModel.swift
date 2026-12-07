@@ -65,6 +65,10 @@ final class AppModel: ObservableObject {
 
     let tunnel = TunnelController()
     private let forwardCore = ForwardCore()
+    /// Forwards the user wants, persisted independently of the core. The core
+    /// refuses to write config.json before it has a token, so anything added
+    /// while it is stopped would otherwise be lost.
+    @Published private(set) var desiredForwards: [ForwardApp] = []
     private let store = ProfileStore()
     private var pollTask: Task<Void, Never>?
     private var statusCancellable: AnyCancellable?
@@ -81,6 +85,7 @@ final class AppModel: ObservableObject {
         store.load()
         profiles = store.profiles
         activeProfile = store.active
+        loadDesiredForwards()
         statusCancellable = tunnel.$status
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
@@ -116,6 +121,9 @@ final class AppModel: ObservableObject {
             if forwardCore.isRunning {
                 let snap = forwardCore.status()
                 if snap != snapshot { apply(snapshot: snap) }
+                if forwardCore.isOnline, apps.count < desiredForwards.count {
+                    await applyDesiredForwards()   // core came up after the list was saved
+                }
                 await refreshApps()
             }
             return
@@ -213,12 +221,47 @@ final class AppModel: ObservableObject {
         store.setActive(profile.id)
         activeProfile = profile
         profiles = store.profiles
+        loadDesiredForwards()
         resetRates()
         Task {
             if tunnel.isConnected {
                 await tunnel.disconnect()
                 await connect()
             }
+        }
+    }
+
+    // MARK: - Desired forwards (forward mode)
+
+    private var desiredForwardURL: URL? {
+        activeProfile.map { AppGroup.container.appendingPathComponent("forward-apps-\($0.id.uuidString).json") }
+    }
+
+    private func loadDesiredForwards() {
+        guard let url = desiredForwardURL,
+              let data = try? Data(contentsOf: url),
+              let list = try? JSONDecoder().decode([ForwardApp].self, from: data) else {
+            desiredForwards = []
+            return
+        }
+        desiredForwards = list
+    }
+
+    private func saveDesiredForwards() {
+        guard let url = desiredForwardURL,
+              let data = try? JSONEncoder().encode(desiredForwards) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    /// Pushes the persisted list into a freshly started core.
+    func applyDesiredForwards() async {
+        guard runMode == .forward, forwardCore.isRunning else { return }
+        for app in desiredForwards where app.enabled {
+            try? forwardCore.addApp(app)
+        }
+        await refreshApps()
+        if !desiredForwards.isEmpty {
+            show(L10n.s("已恢复 \(desiredForwards.count) 条转发规则", "Restored \(desiredForwards.count) forward(s)"))
         }
     }
 
@@ -298,6 +341,7 @@ final class AppModel: ObservableObject {
             let token = try currentToken(for: profile, context: context)
             if runMode == .forward {
                 try forwardCore.start(config: AppModel.forwardConfig(profile: profile, token: token))
+                await applyDesiredForwards()
                 await refreshApps()
                 show(L10n.s("仅转发已启动，保持 App 在前台", "Forwarding started — keep the app open"))
             } else {
@@ -348,14 +392,15 @@ final class AppModel: ObservableObject {
     }
 
     var isConnected: Bool {
-        runMode == .forward ? forwardCore.isRunning : tunnel.isConnected
+        runMode == .forward ? forwardCore.isOnline : tunnel.isConnected
     }
 
     var statusLabel: String {
         if runMode == .forward {
-            return forwardCore.isRunning
-                ? L10n.s("仅转发运行中", "Forwarding")
-                : L10n.s("未连接", "Disconnected")
+            if forwardCore.isOnline { return L10n.s("仅转发运行中", "Forwarding") }
+            let error = forwardCore.stateError
+            return error.isEmpty ? L10n.s("未连接", "Disconnected")
+                                 : L10n.s("登录失败", "Login failed")
         }
         return tunnel.statusLabel
     }
@@ -379,6 +424,19 @@ final class AppModel: ObservableObject {
     /// Read the core's own config.json when the tunnel is stopped, so the list
     /// is not empty and edits can be staged.
     private func offlineApps() -> [ForwardRuntime] {
+        if runMode == .forward {
+            return desiredForwards.map { app in
+                ForwardRuntime(appName: app.appName,
+                               protocolName: app.protocolName,
+                               srcPort: app.srcPort,
+                               peerNode: app.peerNode,
+                               dstHost: app.dstHost,
+                               dstPort: app.dstPort,
+                               whitelist: app.whitelist,
+                               enabled: app.enabled,
+                               forceRelay: app.forceRelay)
+            }
+        }
         guard let profile = activeProfile else { return [] }
         let url = AppGroup.profileDirectory(profile.id).appendingPathComponent("config.json")
         guard let data = try? Data(contentsOf: url),
@@ -403,11 +461,16 @@ final class AppModel: ObservableObject {
     func addApp(_ app: ForwardApp) async {
         guard let profile = activeProfile else { return }
         if runMode == .forward {
-            do {
-                try forwardCore.addApp(app)
-                show(L10n.s("已添加端口转发", "Forward added"))
-            } catch {
-                show(error.localizedDescription)
+            if let index = desiredForwards.firstIndex(where: { $0.id == app.id }) {
+                desiredForwards[index] = app
+            } else {
+                desiredForwards.append(app)
+            }
+            saveDesiredForwards()
+            if forwardCore.isRunning {
+                do { try forwardCore.addApp(app) } catch { show(error.localizedDescription) }
+            } else {
+                show(L10n.s("已保存，开启连接后生效", "Saved — applies on connect"))
             }
             await refreshApps()
             return
@@ -444,6 +507,9 @@ final class AppModel: ObservableObject {
         guard let profile = activeProfile else { return }
         let payload = ["protocol": protocolName, "srcPort": "\(srcPort)"]
         if runMode == .forward {
+            let key = "\(protocolName)-\(srcPort)"
+            desiredForwards.removeAll { $0.id == key }
+            saveDesiredForwards()
             forwardCore.deleteApp(protocolName: protocolName, srcPort: srcPort)
             await refreshApps()
             if !silent { show(L10n.s("已删除", "Deleted")) }
@@ -465,6 +531,10 @@ final class AppModel: ObservableObject {
                        "srcPort": "\(app.srcPort)",
                        "enabled": enabled ? "1" : "0"]
         if runMode == .forward {
+            if let index = desiredForwards.firstIndex(where: { $0.id == app.id }) {
+                desiredForwards[index].enabled = enabled
+                saveDesiredForwards()
+            }
             forwardCore.setEnabled(protocolName: app.protocolName, srcPort: app.srcPort, enabled: enabled)
             await refreshApps()
             show(enabled ? L10n.s("已启用", "Enabled") : L10n.s("已停用", "Disabled"))

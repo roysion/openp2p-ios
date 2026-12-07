@@ -19,6 +19,20 @@ final class ForwardCore {
     private(set) var isRunning = false
     private(set) var lastError: String?
 
+    /// Mirrors the core's own view: logged in and heartbeat fresh.
+    var isOnline: Bool {
+        guard isRunning, let state = stateObject() else { return false }
+        return state["online"] as? Bool ?? false
+    }
+
+    var stateError: String {
+        stateObject()?["error"] as? String ?? ""
+    }
+
+    private func stateObject() -> [String: Any]? {
+        call("state") as? [String: Any]
+    }
+
     // MARK: - Lifecycle
 
     func start(config: TunnelConfig) throws {

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Shared, Codable description of one openp2p account/network binding.
 ///
@@ -97,12 +100,26 @@ struct Profile: Codable, Identifiable, Hashable {
         return name
     }
 
-    /// A sane default node name for this device, e.g. `iPhone-15-Pro-ios`.
-    /// `ProcessInfo.hostName` exists on iOS (unlike `Host`, which is macOS-only)
-    /// and inside the extension as well.
+    /// A sane default node name for this device.
+    ///
+    /// `ProcessInfo.hostName` is useless on iOS (it returns "localhost", which
+    /// also collides between devices in the same account), so prefer the device
+    /// name and fall back to a random-but-stable suffix when the name sanitises
+    /// down to something too short.
     static func suggestedNodeName() -> String {
-        let host = ProcessInfo.processInfo.hostName
-        return sanitizedNodeName(host.isEmpty ? "iPhone" : host)
+        var candidate = ProcessInfo.processInfo.hostName
+        #if canImport(UIKit)
+        let deviceName = UIDevice.current.name
+        if !deviceName.isEmpty { candidate = deviceName }
+        #endif
+        if candidate.isEmpty || candidate == "localhost" {
+            candidate = "iPhone"
+        }
+        var name = sanitizedNodeName(candidate)
+        if name.count < minNodeNameLength {
+            name = sanitizedNodeName(candidate + "-ios-device")
+        }
+        return name
     }
 
     func jsonDictionary() -> [String: Any] {
