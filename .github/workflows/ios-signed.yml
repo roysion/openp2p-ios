@@ -51,6 +51,10 @@ on:
         default: ad-hoc
         type: choice
         options: [ad-hoc, development, app-store, enterprise]
+      strip_extension:
+        description: "只签主 App（删除 PlugIns 扩展，一份描述文件即可；IKEv2 + 仅转发可用，扩展组网不可用）填 1"
+        required: false
+        default: ""
 
 concurrency:
   group: signed-${{ github.ref }}
@@ -71,6 +75,7 @@ jobs:
       # ---------------------------------------------------------------- secrets
       - name: Verify signing secrets are present
         env:
+          STRIP_EXTENSION: ${{ inputs.strip_extension }}
           CERT: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
           P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
@@ -80,6 +85,11 @@ jobs:
         run: |
           set -euo pipefail
           missing=0
+          # A single-profile build only needs the app profile.
+          required="BUILD_CERTIFICATE_BASE64 P12_PASSWORD KEYCHAIN_PASSWORD PROVISIONING_PROFILE_BASE64 TEAM_ID"
+          if [ "${STRIP_EXTENSION:-}" != "1" ]; then
+            required="$required TUNNEL_PROVISIONING_PROFILE_BASE64"
+          fi
           for pair in \
             "BUILD_CERTIFICATE_BASE64=$CERT" \
             "P12_PASSWORD=$P12_PASSWORD" \
@@ -98,7 +108,7 @@ jobs:
             echo "Add the six secrets listed at the top of .github/workflows/ios-signed.yml." >&2
             exit 1
           }
-          echo "all signing secrets present"
+          echo "all signing secrets present (single-profile mode: ${STRIP_EXTENSION:-0})"
 
       # ------------------------------------------------------------- certificate
       # A temporary keychain keeps the runner's default keychain untouched and is
@@ -183,9 +193,12 @@ jobs:
           }
 
           decode "$PROVISIONING_PROFILE_BASE64" "$RUNNER_TEMP/app.mobileprovision"
-          decode "$TUNNEL_PROVISIONING_PROFILE_BASE64" "$RUNNER_TEMP/tunnel.mobileprovision"
+          if [ -n "${TUNNEL_PROVISIONING_PROFILE_BASE64:-}" ]; then
+            decode "$TUNNEL_PROVISIONING_PROFILE_BASE64" "$RUNNER_TEMP/tunnel.mobileprovision"
+          fi
 
           for src in app tunnel; do
+            [ -f "$RUNNER_TEMP/$src.mobileprovision" ] || continue
             file="$RUNNER_TEMP/$src.mobileprovision"
             info=$(inspect "$file")
             uuid=$(echo "$info" | sed -n 1p)
@@ -210,6 +223,7 @@ jobs:
       # Everything that would fail late is checked here, before the 10-minute build.
       - name: Preflight (bundle ids, entitlements, codesign smoke test)
         env:
+          STRIP_EXTENSION: ${{ inputs.strip_extension }}
           TEAM_ID: ${{ secrets.TEAM_ID }}
           APP_ID_INPUT: ${{ inputs.app_bundle_id }}
           EXT_ID_INPUT: ${{ inputs.ext_bundle_id }}
@@ -222,7 +236,9 @@ jobs:
           echo "app bundle id : $app_id"
           echo "ext bundle id : $ext_id"
           echo "tunnel profile covers: $EXT_PROFILE_APPID"
-          if [ "$EXT_PROFILE_APPID" != "$TEAM_ID.$ext_id" ]; then
+          if [ "${STRIP_EXTENSION:-}" = "1" ]; then
+            echo "single-profile mode: extension will be removed after the build"
+          elif [ "$EXT_PROFILE_APPID" != "$TEAM_ID.$ext_id" ]; then
             echo "::error::the tunnel profile authorises $EXT_PROFILE_APPID but the extension is $TEAM_ID.$ext_id — set ext_bundle_id / TUNNEL profile to match"
             exit 1
           fi
@@ -288,12 +304,21 @@ jobs:
           echo "--- archived bundles ---"
           find build/OpenP2P.xcarchive/Products -name '*.app' -o -name '*.appex' | sort
 
+          if [ "${STRIP_EXTENSION:-}" = "1" ]; then
+            # Single-profile mode: the extension cannot be signed, so drop it from
+            # the archive before export. The app then ships IKEv2 + forward-only.
+            echo "single-profile mode: removing PlugIns from the archive"
+            find build/OpenP2P.xcarchive/Products -type d -name 'PlugIns' -prune -exec rm -rf {} + || true
+            find build/OpenP2P.xcarchive/Products -name '*.appex' | sort || true
+          fi
+
       # ----------------------------------------------------------------- export
       # ExportOptions.plist maps EVERY bundle id in the archive to the profile
       # name that authorises it; without the .tunnel entry the export fails with
       # "OpenP2PTunnel requires a provisioning profile".
       - name: Export the signed ipa
         env:
+          STRIP_EXTENSION: ${{ inputs.strip_extension }}
           TEAM_ID: ${{ secrets.TEAM_ID }}
           METHOD: ${{ inputs.export_method }}
           APP_PROFILE: ${{ inputs.app_profile_name || steps.profiles.outputs.app_profile_name }}
@@ -325,6 +350,23 @@ jobs:
           </dict>
           </plist>
           PLIST
+
+          if [ "${STRIP_EXTENSION:-}" = "1" ]; then
+            # Only the app bundle remains; drop the extension mapping so
+            # exportArchive does not look for a profile it does not need.
+            python3 - <<'PY'
+import plistlib
+path = "build/export.plist"
+with open(path, "rb") as handle:
+    data = plistlib.load(handle)
+profiles = data.get("provisioningProfiles", {})
+for key in [k for k in profiles if k.endswith(".tunnel")]:
+    del profiles[key]
+with open(path, "wb") as handle:
+    plistlib.dump(data, handle)
+print("export options:", profiles)
+PY
+          fi
 
           cat build/export.plist
           xcodebuild -exportArchive \

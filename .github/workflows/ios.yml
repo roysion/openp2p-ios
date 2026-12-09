@@ -23,9 +23,6 @@ on:
         required: false
         default: ""
 
-concurrency:
-  group: ios-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
 
 jobs:
   go-core:

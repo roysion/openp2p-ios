@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Entitlements for the OpenP2P iOS app, matched to the provisioning profile
+  app.meerkat3848.sunstone3531 (team U6QGHFQ6PK).
+
+  Use this file when re-signing. The important key is
+  com.apple.developer.networking.vpn.api: without "allow-vpn" the system rejects
+  the IKEv2 configuration and the tunnel appears to come up and die instantly
+  (NEVPNErrorConfigurationInvalid).
+
+  codesign -f -s "iPhone Distribution: <name> (U6QGHFQ6PK)" \
+      --entitlements OpenP2P.entitlements \
+      --timestamp=none Payload/OpenP2P.app
+-->
+<plist version="1.0">
+<dict>
+	<key>application-identifier</key>
+	<string>U6QGHFQ6PK.app.meerkat3848.sunstone3531</string>
+	<key>com.apple.developer.team-identifier</key>
+	<string>U6QGHFQ6PK</string>
+	<key>get-task-allow</key>
+	<false/>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>U6QGHFQ6PK.*</string>
+	</array>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.e8bd886628fca499.1</string>
+	</array>
+	<key>com.apple.developer.networking.vpn.api</key>
+	<array>
+		<string>allow-vpn</string>
+	</array>
+	<key>com.apple.developer.networking.networkextension</key>
+	<array>
+		<string>packet-tunnel-provider</string>
+	</array>
+</dict>
+</plist>
