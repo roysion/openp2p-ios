@@ -96,11 +96,27 @@ def _entitlements_blob(codesig: bytes) -> bytes | None:
 def check(path: Path) -> int:
     if path.suffix.lower() == ".ipa":
         with zipfile.ZipFile(path) as archive:
-            app_bin = next((n for n in archive.namelist()
-                            if n.startswith("Payload/") and n.count("/") == 2
-                            and not n.endswith("/")), None)
-            if not app_bin:
-                print("no app binary found inside the ipa", file=sys.stderr)
+            names = [n for n in archive.namelist() if n.startswith("Payload/") and not n.endswith("/")]
+
+            # The executable is Payload/<Name>.app/<Name>; matching that shape
+            # avoids picking up resources such as AppIcon60x60@2x.png, which is
+            # what the first version of this script did.
+            app_bin = None
+            for name in names:
+                parts = name.split("/")
+                if len(parts) == 3 and parts[2] == parts[1].removesuffix(".app"):
+                    app_bin = name
+                    break
+            if app_bin is None:
+                # Fall back to the first entry that actually looks like a Mach-O.
+                for name in names:
+                    head = archive.read(name)[:4]
+                    if head in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe",
+                                b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce"):
+                        app_bin = name
+                        break
+            if app_bin is None:
+                print("no Mach-O executable found inside the ipa", file=sys.stderr)
                 return 1
             print(f"binary in ipa: {app_bin}")
             data = archive.read(app_bin)
