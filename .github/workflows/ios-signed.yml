@@ -502,12 +502,14 @@ jobs:
       - name: Build the Go framework
         run: |
           chmod +x scripts/build-go.sh
-          ./scripts/ios-build-framework-only.sh 2>/dev/null || ./scripts/build-ios.sh --framework-only
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          ./scripts/build-go.sh release
 
       - name: Generate the project
+        working-directory: ios
         run: |
           brew install xcodegen >/dev/null 2>&1 || true
-          cd ios && xcodegen generate
+          xcodegen generate --spec project.yml
 
       - name: Archive without signing
         env:
