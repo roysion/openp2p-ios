@@ -61,7 +61,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Two-profile mode: the app and the embedded extension are each signed with
+  # their own profile. Used when both profiles are available.
   signed:
+    if: ${{ inputs.strip_extension != '1' }}
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -425,3 +428,179 @@ PY
         run: |
           security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
           rm -f "$RUNNER_TEMP/cert.p12"
+
+  # Single-profile mode: archive without signing, drop the extension, then sign
+  # the app by hand with an explicitly rendered entitlements plist. Xcode's
+  # per-target profile validation is bypassed (there is nothing left to validate
+  # after PlugIns is removed) while codesign still runs on macOS, so the
+  # signature is a real one — unlike re-signing on Windows, where tools silently
+  # drop entitlements they do not know.
+  signed-single:
+    if: ${{ inputs.strip_extension == '1' }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.20"
+          cache: false
+
+      - name: Verify the single-profile secrets
+        env:
+          CERT: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          PROFILE: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
+          TEAM: ${{ secrets.TEAM_ID }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for pair in "BUILD_CERTIFICATE_BASE64=$CERT" "P12_PASSWORD=$P12_PASSWORD" \
+                      "PROVISIONING_PROFILE_BASE64=$PROFILE" "TEAM_ID=$TEAM"; do
+            name="${pair%%=*}"
+            [ -n "${pair#*=}" ] || { echo "::error::secret $name is empty"; missing=1; }
+          done
+          [ "$missing" -eq 0 ] || exit 1
+          echo "single-profile secrets present"
+
+      - name: Import the distribution certificate
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PASSWORD="${KEYCHAIN_PASSWORD:-openp2p-ci}"
+          CERT_PATH="$RUNNER_TEMP/cert.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          echo -n "$BUILD_CERTIFICATE_BASE64" | base64 --decode -o "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$P12_PASSWORD" -A -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+
+      - name: Resolve identity and install the app profile by UUID
+        id: single
+        env:
+          PROVISIONING_PROFILE_BASE64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          identity=$(security find-identity -v -p codesigning "$RUNNER_TEMP/app-signing.keychain-db" \
+            | awk -F'"' '/Apple Distribution|iPhone Distribution/{print $2; exit}')
+          [ -n "${identity:-}" ] || { echo "::error::no signing identity"; exit 1; }
+
+          PROFILE_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$PROFILE_DIR"
+          echo -n "$PROVISIONING_PROFILE_BASE64" | base64 --decode -o "$RUNNER_TEMP/app.mobileprovision"
+          security cms -D -i "$RUNNER_TEMP/app.mobileprovision" > "$RUNNER_TEMP/app.plist"
+          uuid=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/app.plist")
+          name=$(/usr/libexec/PlistBuddy -c "Print :Name" "$RUNNER_TEMP/app.plist")
+          appid=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" "$RUNNER_TEMP/app.plist")
+          cp -f "$RUNNER_TEMP/app.mobileprovision" "$PROFILE_DIR/$uuid.mobileprovision"
+          echo "profile: '$name' uuid=$uuid covers=$appid"
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+          echo "uuid=$uuid" >> "$GITHUB_OUTPUT"
+          echo "appid=$appid" >> "$GITHUB_OUTPUT"
+
+      - name: Build the Go framework
+        run: |
+          chmod +x scripts/build-go.sh
+          ./scripts/ios-build-framework-only.sh 2>/dev/null || ./scripts/build-ios.sh --framework-only
+
+      - name: Generate the project
+        run: |
+          brew install xcodegen >/dev/null 2>&1 || true
+          cd ios && xcodegen generate
+
+      - name: Archive without signing
+        env:
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+          APP_ID_INPUT: ${{ inputs.app_bundle_id }}
+          EXT_ID_INPUT: ${{ inputs.ext_bundle_id }}
+          APP_GROUP_INPUT: ${{ inputs.app_group_id }}
+        run: |
+          set -euo pipefail
+          app_id="${APP_ID_INPUT:-$(grep -E '^APP_BUNDLE_ID' ios/Config/Signing.xcconfig | awk -F'=' '{gsub(/ /,"",$2); print $2}')}"
+          ext_id="${EXT_ID_INPUT:-${app_id}.tunnel}"
+          group="${APP_GROUP_INPUT:-$(grep -E '^APP_GROUP_ID' ios/Config/Signing.xcconfig | awk -F'=' '{gsub(/ /,"",$2); print $2}')}"
+          echo "app=$app_id ext=$ext_id group=$group"
+          xcodebuild \
+            -project ios/OpenP2P.xcodeproj \
+            -scheme OpenP2P \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            -archivePath build/OpenP2P.xcarchive \
+            TEAM_ID="$TEAM_ID" \
+            APP_BUNDLE_ID="$app_id" \
+            EXT_BUNDLE_ID="$ext_id" \
+            APP_GROUP_ID="$group" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            archive
+          find build/OpenP2P.xcarchive/Products -maxdepth 3 -name '*.app' -o -maxdepth 4 -name '*.appex' | sort
+
+      - name: Sign the app with rendered entitlements
+        env:
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+          IDENTITY: ${{ steps.single.outputs.identity }}
+          PROFILE_UUID: ${{ steps.single.outputs.uuid }}
+          APP_ID_INPUT: ${{ inputs.app_bundle_id }}
+          APP_GROUP_INPUT: ${{ inputs.app_group_id }}
+        run: |
+          set -euo pipefail
+          app_id="${APP_ID_INPUT:-$(grep -E '^APP_BUNDLE_ID' ios/Config/Signing.xcconfig | awk -F'=' '{gsub(/ /,"",$2); print $2}')}"
+          group="${APP_GROUP_INPUT:-$(grep -E '^APP_GROUP_ID' ios/Config/Signing.xcconfig | awk -F'=' '{gsub(/ /,"",$2); print $2}')}"
+          APP="$(find build/OpenP2P.xcarchive/Products -maxdepth 3 -name 'OpenP2P.app' | head -n1)"
+          [ -d "$APP" ] || { echo "::error::app bundle not found in the archive"; exit 1; }
+
+          echo "removing the extension (single-profile build)"
+          rm -rf "$APP/PlugIns"
+
+          echo "rendering entitlements"
+          python3 scripts/render-entitlements.py \
+            --template ios/OpenP2P/OpenP2P.entitlements \
+            --out build/app.entitlements \
+            --app-id "$app_id" --group "$group" --team "$TEAM_ID"
+          cat build/app.entitlements
+
+          echo "embedding the provisioning profile"
+          cp "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision" \
+             "$APP/embedded.mobileprovision"
+
+          echo "signing"
+          codesign -f -s "$IDENTITY" --entitlements build/app.entitlements \
+            --timestamp=none --generate-entitlement-der "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+          echo "--- signature ---"
+          codesign -dv --verbose=4 "$APP" 2>&1 | grep -E 'Identifier|TeamIdentifier|Authority' || true
+
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          ( cd out && zip -qry OpenP2P-single-profile.ipa Payload )
+          ls -lh out/
+
+      - name: Verify the entitlements actually landed in the binary
+        run: |
+          set -euo pipefail
+          python3 scripts/check-entitlements.py out/OpenP2P-single-profile.ipa
+
+      - name: Upload ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: openp2p-ios-signed-single-profile
+          path: out/*.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Cleanup
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
