@@ -357,18 +357,10 @@ jobs:
           if [ "${STRIP_EXTENSION:-}" = "1" ]; then
             # Only the app bundle remains; drop the extension mapping so
             # exportArchive does not look for a profile it does not need.
-            python3 - <<'PY'
-import plistlib
-path = "build/export.plist"
-with open(path, "rb") as handle:
-    data = plistlib.load(handle)
-profiles = data.get("provisioningProfiles", {})
-for key in [k for k in profiles if k.endswith(".tunnel")]:
-    del profiles[key]
-with open(path, "wb") as handle:
-    plistlib.dump(data, handle)
-print("export options:", profiles)
-PY
+            # PlistBuddy keeps this a one-liner: an inline python heredoc inside a
+            # YAML block scalar is what broke this file once already.
+            /usr/libexec/PlistBuddy -c "Delete :provisioningProfiles:${ext_id}" build/export.plist \
+              || echo "note: no .tunnel entry to delete"
           fi
 
           cat build/export.plist
