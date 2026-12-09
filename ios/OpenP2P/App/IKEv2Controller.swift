@@ -170,7 +170,7 @@ final class IKEv2Controller: NSObject, ObservableObject {
             Log.app.info("IKEv2 connect requested for \(settings.server, privacy: .public)")
         } catch {
             lastError = IKEv2Controller.describe(error)
-            Log.app.error("IKEv2 connect failed: \(lastError ?? "", privacy: .public)")
+            Log.app.error("IKEv2 connect failed: \(self.lastError ?? "", privacy: .public)")
         }
     }
 
