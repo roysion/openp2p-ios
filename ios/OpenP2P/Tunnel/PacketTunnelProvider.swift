@@ -486,12 +486,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         var snapshot = bridge.status()
         if !snapshot.node.isEmpty, snapshot.node != registeredNodeName {
             registeredNodeName = snapshot.node
-            TunnelDiagnostics.log("ext", "registered as \(snapshot.node, privacy: .public)", profileID: tunnelConfig.profileID)
+            TunnelDiagnostics.log("ext", "registered as \(snapshot.node)", profileID: tunnelConfig.profileID)
             // The name this run builds its routes from just changed, so the
             // membership we already have may now match. Re-apply it rather than
             // waiting for the server to push again.
             if let push = lastPush, !push.isEmpty {
-                TunnelDiagnostics.log("ext", "re-applying the last push for \(snapshot.node, privacy: .public)",
+                TunnelDiagnostics.log("ext", "re-applying the last push for \(snapshot.node)",
                                       profileID: tunnelConfig.profileID)
                 applySettings(push: push) { _ in }
             }
