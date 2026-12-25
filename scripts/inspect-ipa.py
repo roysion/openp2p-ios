@@ -38,6 +38,19 @@ def load_profile(data: bytes) -> dict | None:
         return None
 
 
+def profile_bundle_id(application_identifier: str | None) -> str:
+    """Strip the team prefix from a profile's application-identifier.
+
+    A profile lists `application-identifier` as `<TEAMID>.<bundle id>` (and a
+    wildcard profile as `<TEAMID>.*`), while CFBundleIdentifier is the bare
+    bundle id, so comparing them raw reports a mismatch on every correct build.
+    """
+    if not application_identifier:
+        return ""
+    _, _, rest = application_identifier.partition(".")
+    return rest or application_identifier
+
+
 def read_plist(zf: zipfile.ZipFile, name: str) -> dict:
     return plistlib.loads(zf.read(name))
 
@@ -136,7 +149,7 @@ def main() -> int:
                     print(f"  expires     : {prof.get('ExpirationDate')}")
                     print(f"  NE          : {ne}")
                     print(f"  groups      : {groups}")
-                    if pid != ext_id:
+                    if profile_bundle_id(pid) != ext_id:
                         bad.append(f"扩展的 profile App ID ({pid}) ≠ 扩展 Bundle ID ({ext_id})")
                     if not ne or "packet-tunnel-provider" not in ne:
                         bad.append("扩展的 profile 里没有 packet-tunnel-provider")
@@ -168,7 +181,7 @@ def main() -> int:
                 print(f"  NE          : {ne}")
                 print(f"  groups      : {groups}")
                 print(f"  devices     : {len(prof.get('ProvisionedDevices') or [])}")
-                if pid != app_id:
+                if profile_bundle_id(pid) != app_id:
                     bad.append(f"App 的 profile App ID ({pid}) ≠ App Bundle ID ({app_id})")
                 if not ne or "packet-tunnel-provider" not in ne:
                     bad.append("App 的 profile 里没有 packet-tunnel-provider")

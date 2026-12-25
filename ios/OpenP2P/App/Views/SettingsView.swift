@@ -13,11 +13,6 @@ struct SettingsView: View {
     @State private var biometricBusy = false
     @State private var ipv6Translation = false
     @State private var runModeDraft: AppModel.RunMode = .vpn
-    @State private var ikev2Server = ""
-    @State private var ikev2RemoteID = ""
-    @State private var ikev2LocalID = ""
-    @State private var ikev2PSK = ""
-    @State private var ikev2MTU = "1400"
     @FocusState private var keyboardFocused: Bool
     @State private var onDemandMode: OnDemandConfig.Mode = .off
     @State private var ssidDraft = ""
@@ -32,7 +27,6 @@ struct SettingsView: View {
                         deviceSection
                         securitySection
                         modeSection
-                        if model.runMode == .ikev2 { ikev2Section }
                         networkSection
                         onDemandSection
                         interfaceSection
@@ -339,92 +333,6 @@ struct SettingsView: View {
         AppModel.RunMode.allCases.filter { BuildVariant.hasTunnelExtension || $0 != .vpn }
     }
 
-    // MARK: - IKEv2
-
-    private var ikev2Section: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            SectionHeader(title: L10n.s("IKEv2 网关", "IKEv2 gateway"), trailing: nil)
-
-            fieldRow(L10n.s("服务器地址", "Server"), text: $ikev2Server,
-                     prompt: "vpn.example.com / 1.2.3.4")
-            fieldRow(L10n.s("Remote ID", "Remote ID"), text: $ikev2RemoteID,
-                     prompt: L10n.s("留空则用服务器地址", "empty = server address"))
-            fieldRow(L10n.s("Local ID", "Local ID"), text: $ikev2LocalID,
-                     prompt: L10n.s("可选", "optional"))
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(L10n.s("预共享密钥 (PSK)", "Pre-shared key"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.6))
-                SecureField("", text: $ikev2PSK,
-                            prompt: Text("psk").foregroundColor(.white.opacity(0.25)))
-                    .focused($keyboardFocused)
-                    .submitLabel(.done)
-                    .onSubmit { keyboardFocused = false }
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .font(.system(size: 13, design: .monospaced))
-                    .padding(10)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.06)))
-            }
-
-            HStack(spacing: 10) {
-                Text(L10n.s("MTU", "MTU"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.6))
-                TextField("", text: $ikev2MTU)
-                    .keyboardType(.numberPad)
-                    .font(.system(size: 13, design: .monospaced))
-                    .frame(width: 80)
-                    .padding(8)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.06)))
-                Spacer()
-                Button(L10n.s("保存", "Save")) {
-                    var settings = model.ikev2Settings
-                    settings.server = ikev2Server.trimmingCharacters(in: .whitespaces)
-                    settings.remoteIdentifier = ikev2RemoteID.trimmingCharacters(in: .whitespaces)
-                    settings.localIdentifier = ikev2LocalID.trimmingCharacters(in: .whitespaces)
-                    settings.mtu = Int(ikev2MTU) ?? 1400
-                    // Order matters: the save persists whatever is in ikev2PSK.
-                    model.ikev2PSK = ikev2PSK
-                    model.saveIKEv2Settings(settings)
-                    keyboardFocused = false
-                    model.show(L10n.s("IKEv2 配置已保存", "IKEv2 settings saved"))
-                }
-                .font(.system(size: 12, weight: .semibold))
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Capsule().fill(Theme.accent.opacity(0.16)))
-                .foregroundStyle(Theme.accent)
-            }
-
-            Text(L10n.s("系统级 VPN：连接后 App 可退到后台。流量经网关转发进 openp2p 网络，不是手机直连 P2P。",
-                        "System VPN: keeps running in the background. Traffic is relayed through the gateway, not peer-to-peer."))
-                .font(.system(size: 10))
-                .foregroundStyle(.white.opacity(0.35))
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .glassCard(padding: 16)
-    }
-
-    private func fieldRow(_ title: String, text: Binding<String>, prompt: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.system(size: 11))
-                .foregroundStyle(.white.opacity(0.6))
-            TextField("", text: text,
-                      prompt: Text(prompt).foregroundColor(.white.opacity(0.25)))
-                .focused($keyboardFocused)
-                .submitLabel(.done)
-                .onSubmit { keyboardFocused = false }
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
-                .font(.system(size: 13, design: .monospaced))
-                .padding(10)
-                .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.06)))
-        }
-    }
-
     // MARK: - Network behaviour
 
     private var networkSection: some View {
@@ -573,7 +481,7 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 12) {
             SectionHeader(title: L10n.s("关于", "About"), trailing: nil)
 
-            aboutRow(L10n.s("App 版本", "App version"), Bundle.main.appVersion)
+            versionRow
             aboutRow(L10n.s("核心版本", "Core version"),
                      model.snapshot.version.isEmpty ? "—" : model.snapshot.version)
             aboutRow(L10n.s("运行模式", "Mode"),
@@ -596,6 +504,51 @@ struct SettingsView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .glassCard(padding: 16)
+    }
+
+    /// The version number doubles as the manual update check. It is the place a
+    /// user naturally looks, so no separate button is needed.
+    private var versionRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                Task { await model.checkForUpdate() }
+            } label: {
+                HStack {
+                    Text(L10n.s("App 版本", "App version"))
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white.opacity(0.6))
+                    Spacer()
+                    if case .checking = model.update.phase {
+                        ProgressView().controlSize(.small)
+                            .padding(.trailing, 2)
+                    } else {
+                        Text(Bundle.main.appVersion)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(Theme.accent)
+                    }
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.accent.opacity(0.75))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            switch model.update.phase {
+            case .available(let release):
+                Text(L10n.s("发现新版本 \(release.version)，到「网络」页下载",
+                            "Version \(release.version) available — open the Network tab"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.online)
+            case .downloading(let fraction):
+                Text(L10n.s("正在下载 \(Int((fraction * 100).rounded()))%",
+                            "Downloading \(Int((fraction * 100).rounded()))%"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+            default:
+                EmptyView()
+            }
+        }
     }
 
     private func aboutRow(_ title: String, _ value: String) -> some View {
@@ -632,10 +585,6 @@ struct SettingsView: View {
         ipv6Translation = profile.ipv6Translation
         onDemandMode = model.onDemand.mode
         runModeDraft = model.runMode
-        ikev2Server = model.ikev2Settings.server
-        ikev2RemoteID = model.ikev2Settings.remoteIdentifier
-        ikev2LocalID = model.ikev2Settings.localIdentifier
-        ikev2MTU = "\(model.ikev2Settings.mtu)"
     }
 }
 

@@ -31,9 +31,13 @@ final class AppModel: ObservableObject {
     /// How the core runs on this device.
     /// - vpn: inside the Network Extension (needs a profile for the appex)
     /// - forward: inside the app process, port forwarding only, no profile needed
+    ///
+    /// The system-IKEv2 mode that used to sit here is gone: it required
+    /// `com.apple.developer.networking.vpn.api` (allow-vpn), which a purchased
+    /// signing bundle can't be trusted to carry, and a signature without it dies
+    /// with NEVPNError 1 within seconds.
     enum RunMode: String, CaseIterable, Identifiable {
         case vpn
-        case ikev2
         case forward
 
         var id: String { rawValue }
@@ -41,7 +45,6 @@ final class AppModel: ObservableObject {
         var title: String {
             switch self {
             case .vpn: return L10n.s("扩展组网（真 P2P）", "Extension tunnel (true P2P)")
-            case .ikev2: return L10n.s("IKEv2 系统 VPN", "IKEv2 system VPN")
             case .forward: return L10n.s("仅转发（无 VPN 权限）", "Forward-only (no VPN)")
             }
         }
@@ -51,9 +54,6 @@ final class AppModel: ObservableObject {
             case .vpn:
                 return L10n.s("核心跑在 Network Extension 里，真 P2P 组网，后台常驻",
                               "Core in the Network Extension, true P2P, runs in background; needs two profiles")
-            case .ikev2:
-                return L10n.s("用系统内置 IKEv2 连到一台网关，系统级 VPN、后台常驻；流量经网关转发，需要一台端点",
-                              "System IKEv2 tunnel to a gateway: background VPN without an extension; traffic goes through the gateway")
             case .forward:
                 return L10n.s("核心跑在 App 内，只能做端口转发，App 进入后台会暂停",
                               "Core runs in the app; forwards only, pauses in background")
@@ -81,18 +81,19 @@ final class AppModel: ObservableObject {
 
     let tunnel = TunnelController()
     private let forwardCore = ForwardCore()
-    let ikev2 = IKEv2Controller()
-    /// IKEv2 endpoint configuration, persisted per profile (no secret here).
-    @Published var ikev2Settings = IKEv2Controller.Settings()
-    /// Pre-shared key typed by the user; handed to the controller which stores a
-    /// keychain reference, never plain text in a file.
-    @Published var ikev2PSK = ""
-    /// Event log for IKEv2 mode. The core is not running here, so the core log
-    /// page had nothing to show; this keeps what the app itself observed.
-    @Published private(set) var ikev2Events: [String] = []
-    @Published private(set) var gatewayTestResult: String?
-    private var lastIKEv2Status: NEVPNStatus = .invalid
-    private var ikev2ConnectStartedAt: Date?
+    /// GitHub release polling plus the IPA download. The dashboard card and the
+    /// version row in Settings both drive it.
+    let update = UpdateCenter()
+
+    /// Set when a download lands. `RootView` presents the share sheet from this,
+    /// so the sheet is not tied to a card's position in the scroll view.
+    @Published var shareItem: ShareItem?
+
+    struct ShareItem: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
     /// Forwards the user wants, persisted independently of the core. The core
     /// refuses to write config.json before it has a token, so anything added
     /// while it is stopped would otherwise be lost.
@@ -110,9 +111,7 @@ final class AppModel: ObservableObject {
         // A build without the extension can only run in forward mode; picking
         // VPN there means "install a VPN profile that can never start".
         let storedMode = RunMode(rawValue: UserDefaults.standard.string(forKey: AppModel.runModeKey) ?? "") ?? .vpn
-        // A package without the extension cannot run .vpn, but .ikev2 and .forward
-        // both work — keep whatever the user picked instead of resetting it.
-        let allowed: [RunMode] = BuildVariant.hasTunnelExtension ? RunMode.allCases : [.ikev2, .forward]
+        let allowed: [RunMode] = BuildVariant.hasTunnelExtension ? RunMode.allCases : [.forward]
         runMode = allowed.contains(storedMode) ? storedMode : .forward
         biometricsRequired = UserDefaults.standard.bool(forKey: AppModel.biometricsKey)
         statusCancellable = tunnel.$status
@@ -121,6 +120,17 @@ final class AppModel: ObservableObject {
                 guard let self else { return }
                 Task { await self.refreshApps() }
             }
+        // A finished download goes straight to the share sheet: the next stop is
+        // the user's signing tool, so there is no reason to make them tap again.
+        update.$phase
+            .receive(on: RunLoop.main)
+            .sink { [weak self] phase in
+                guard let self else { return }
+                if case .downloaded(let url) = phase {
+                    self.shareItem = ShareItem(url: url)
+                }
+            }
+            .store(in: &cancellables)
         NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.beginBackgroundGrace() }
@@ -144,7 +154,6 @@ final class AppModel: ObservableObject {
         profiles = store.profiles
         activeProfile = store.active
         loadDesiredForwards()
-        loadIKEv2Settings()
         onDemand = OnDemandConfig.load()
         if !BuildVariant.hasTunnelExtension, runMode == .vpn {
             runMode = .forward
@@ -154,11 +163,10 @@ final class AppModel: ObservableObject {
         if BuildVariant.hasTunnelExtension {
             await tunnel.refresh()
         }
-        if runMode == .ikev2 {
-            await ikev2.refresh()
-            lastIKEv2Status = ikev2.status
-        }
         await refreshApps()
+        // Deliberately after `ready`: a slow or blocked network must never hold
+        // up the first usable frame.
+        Task { await update.check() }
     }
 
     private func startPolling() {
@@ -173,33 +181,6 @@ final class AppModel: ObservableObject {
     }
 
     private func tick() async {
-        if runMode == .ikev2 {
-            await ikev2.refresh()
-            if ikev2.status != lastIKEv2Status {
-                let previous = lastIKEv2Status
-                lastIKEv2Status = ikev2.status
-                noteIKEv2("status -> \(ikev2.statusLabel)")
-                if let error = ikev2.lastError, !error.isEmpty { noteIKEv2("error: \(error)") }
-
-                // A tunnel that comes up and dies within a few seconds is the
-                // classic signature of an app whose code signature does not carry
-                // com.apple.developer.networking.vpn.api. Say so instead of
-                // leaving the user with a card that just blinks.
-                if ikev2.status == .disconnected,
-                   let started = ikev2ConnectStartedAt,
-                   Date().timeIntervalSince(started) < 10,
-                   previous == .connecting || previous == .connected || previous == .invalid {
-                    let hint = (ikev2.lastError?.isEmpty == false)
-                        ? ikev2.lastError!
-                        : L10n.s("系统在 10 秒内断开了隧道。最常见原因：签名时没有保留 com.apple.developer.networking.vpn.api (allow-vpn) 这条 entitlement。用 codesign -d --entitlements - 检查签名后的 App。",
-                                 "iOS dropped the tunnel within 10s. Most likely the signature lacks com.apple.developer.networking.vpn.api (allow-vpn).")
-                    noteIKEv2("dropped: \(hint)")
-                    show(hint)
-                    ikev2ConnectStartedAt = nil
-                }
-            }
-            return
-        }
         if runMode == .forward {
             if forwardCore.isRunning {
                 let snap = forwardCore.status()
@@ -305,79 +286,11 @@ final class AppModel: ObservableObject {
         activeProfile = profile
         profiles = store.profiles
         loadDesiredForwards()
-        loadIKEv2Settings()
         resetRates()
         Task {
             if tunnel.isConnected {
                 await tunnel.disconnect()
                 await connect()
-            }
-        }
-    }
-
-    // MARK: - IKEv2 event log
-
-    private func noteIKEv2(_ text: String) {
-        let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-        ikev2Events.append("[\(stamp)] \(text)")
-        if ikev2Events.count > 300 { ikev2Events.removeFirst(ikev2Events.count - 300) }
-    }
-
-    /// Tries a TCP handshake to a peer inside the SDWAN through the tunnel.
-    /// ICMP needs root, so this is the honest test an app can run.
-    func testGateway(host: String = "10.2.3.12", ports: [UInt16] = [445, 22, 80, 443]) async {
-        guard ikev2.isConnected else {
-            gatewayTestResult = L10n.s("未连接：先点开启，等状态变成「IKEv2 已连接」",
-                                       "Not connected — connect first")
-            return
-        }
-        gatewayTestResult = L10n.s("测试中…", "testing…")
-        noteIKEv2("reachability test -> \(host) \(ports)")
-        var lines: [String] = []
-        for port in ports {
-            let started = Date()
-            let ok = await Self.tcpProbe(host: host, port: port, timeout: 3)
-            let ms = Int(Date().timeIntervalSince(started) * 1000)
-            lines.append("\(host):\(port)  \(ok ? "OK" : "timeout")  \(ms)ms")
-            noteIKEv2("probe \(host):\(port) -> \(ok ? "ok" : "fail") \(ms)ms")
-            if ok { break }   // one open port is proof enough
-        }
-        gatewayTestResult = lines.joined(separator: "\n")
-    }
-
-    /// Non-blocking connect with a hard timeout. A plain blocking connect can sit
-    /// for 75s on an unreachable address, which made the test button look frozen.
-    private static func tcpProbe(host: String, port: UInt16, timeout: TimeInterval) async -> Bool {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                let fd = socket(AF_INET, SOCK_STREAM, 0)
-                guard fd >= 0 else { continuation.resume(returning: false); return }
-                defer { close(fd) }
-
-                let flags = fcntl(fd, F_GETFL, 0)
-                _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-
-                var addr = sockaddr_in()
-                addr.sin_family = sa_family_t(AF_INET)
-                addr.sin_port = port.bigEndian
-                inet_pton(AF_INET, host, &addr.sin_addr)
-
-                let rc = withUnsafePointer(to: &addr) { ptr -> Int32 in
-                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                        Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
-                    }
-                }
-                if rc == 0 { continuation.resume(returning: true); return }
-                guard errno == EINPROGRESS else { continuation.resume(returning: false); return }
-
-                var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                let ready = poll(&descriptor, 1, Int32(timeout * 1000))
-                guard ready > 0 else { continuation.resume(returning: false); return }
-
-                var socketError: Int32 = 0
-                var length = socklen_t(MemoryLayout<Int32>.size)
-                getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &length)
-                continuation.resume(returning: socketError == 0)
             }
         }
     }
@@ -396,36 +309,6 @@ final class AppModel: ObservableObject {
             return
         }
         desiredForwards = list
-    }
-
-    private var ikev2SettingsURL: URL? {
-        activeProfile.map { AppGroup.container.appendingPathComponent("ikev2-\($0.id.uuidString).json") }
-    }
-
-    func loadIKEv2Settings() {
-        guard let url = ikev2SettingsURL,
-              let data = try? Data(contentsOf: url),
-              let settings = try? JSONDecoder().decode(IKEv2Controller.Settings.self, from: data) else {
-            ikev2Settings = IKEv2Controller.Settings()
-            return
-        }
-        ikev2Settings = settings
-        if let profile = activeProfile {
-            ikev2PSK = IKEv2Controller.loadPSKValue(account: profile.id.uuidString)
-        }
-    }
-
-    func saveIKEv2Settings(_ settings: IKEv2Controller.Settings) {
-        ikev2Settings = settings
-        if let url = ikev2SettingsURL,
-           let data = try? JSONEncoder().encode(settings) {
-            try? data.write(to: url, options: .atomic)
-        }
-        // Persist the key too: saving used to keep it in memory only, so the
-        // field came back empty after a restart.
-        if let profile = activeProfile, !ikev2PSK.isEmpty {
-            IKEv2Controller.savePSKValue(ikev2PSK, account: profile.id.uuidString)
-        }
     }
 
     private func saveDesiredForwards() {
@@ -520,25 +403,6 @@ final class AppModel: ObservableObject {
             }
         }
 
-        if runMode == .ikev2 {
-            let psk = ikev2PSK
-            guard !psk.isEmpty else {
-                show(L10n.s("请先在设置里填写 IKEv2 预共享密钥", "Enter the IKEv2 pre-shared key in Settings first"))
-                return
-            }
-            noteIKEv2("connect -> \(ikev2Settings.server) remoteID=\(ikev2Settings.remoteIdentifier)")
-            ikev2ConnectStartedAt = Date()
-            lastIKEv2Status = .invalid
-            await ikev2.connect(settings: ikev2Settings, psk: psk)
-            if let error = ikev2.lastError {
-                noteIKEv2("error: \(error)")
-                show(error)
-            } else {
-                noteIKEv2("request accepted, status=\(ikev2.statusLabel)")
-            }
-            return
-        }
-
         do {
             let token = try currentToken(for: profile, context: context)
             if runMode == .forward {
@@ -576,9 +440,6 @@ final class AppModel: ObservableObject {
         case .forward:
             forwardCore.stop()
             apps = offlineApps()
-        case .ikev2:
-            noteIKEv2("disconnect requested")
-            await ikev2.disconnect()
         case .vpn:
             await tunnel.disconnect()
         }
@@ -591,10 +452,8 @@ final class AppModel: ObservableObject {
         guard mode != runMode else { return }
         await disconnect()
         await tunnel.disconnect()
-        await ikev2.disconnect()
         forwardCore.stop()
         runMode = mode
-        if mode == .ikev2 { await ikev2.refresh() }
         snapshot = .empty
         apps = offlineApps()
         show(mode == .forward
@@ -620,13 +479,11 @@ final class AppModel: ObservableObject {
     var isConnected: Bool {
         switch runMode {
         case .forward: return forwardCore.isOnline
-        case .ikev2: return ikev2.isConnected
         case .vpn: return tunnel.isConnected
         }
     }
 
     var statusLabel: String {
-        if runMode == .ikev2 { return ikev2.statusLabel }
         if runMode == .forward {
             if forwardCore.isOnline { return L10n.s("仅转发运行中", "Forwarding") }
             let error = forwardCore.stateError
@@ -833,15 +690,37 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // MARK: - Updates
+
+    /// Manual check, driven by tapping the version row in Settings. Reports the
+    /// outcomes the dashboard card cannot show: already current, or a failure.
+    func checkForUpdate() async {
+        await update.check()
+        switch update.phase {
+        case .upToDate(let version):
+            show(L10n.s("已是最新版本 \(version)", "Already up to date (\(version))"))
+        case .failed(let message):
+            show(message)
+        case .available(let release):
+            show(L10n.s("发现新版本 \(release.version)", "Version \(release.version) is available"))
+        default:
+            break
+        }
+    }
+
+    func downloadUpdate(_ release: UpdateCenter.Release) {
+        update.download(release)
+    }
+
+    /// The share sheet closed. The file stays in the temporary directory so the
+    /// card can offer it again without downloading twice.
+    func shareSheetDismissed() {
+        shareItem = nil
+    }
+
     // MARK: - Logs
 
     func loadLog() async {
-        if runMode == .ikev2 {
-            logText = ikev2Events.isEmpty
-                ? L10n.s("（IKEv2 模式：本机不运行核心，这里显示 App 侧事件）", "(IKEv2 mode: app-side events)")
-                : ikev2Events.joined(separator: "\n")
-            return
-        }
         if runMode == .forward, forwardCore.isRunning {
             logText = forwardCore.logTail()
             return

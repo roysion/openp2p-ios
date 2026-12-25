@@ -53,9 +53,18 @@ def main() -> int:
                 "com.apple.developer.networking.vpn.api",
                 "com.apple.security.application-groups"):
         print(f"  {key} = {rendered.get(key)}")
-    if "allow-vpn" not in (rendered.get("com.apple.developer.networking.vpn.api") or []):
-        print("ERROR: allow-vpn missing from the template", flush=True)
+    # The hard requirement is the packet tunnel provider, which the profile must
+    # also authorise. allow-vpn (com.apple.developer.networking.vpn.api) is
+    # optional: it is only needed for the IKEv2/system-VPN mode, and a profile
+    # that does not carry it makes codesign reject the archive if it is asked
+    # for. Warn instead of failing so both kinds of profile can be signed.
+    ne = rendered.get("com.apple.developer.networking.networkextension") or []
+    if "packet-tunnel-provider" not in ne:
+        print("ERROR: packet-tunnel-provider missing from the template", flush=True)
         return 1
+    if "allow-vpn" not in (rendered.get("com.apple.developer.networking.vpn.api") or []):
+        print("  note: allow-vpn not requested (IKEv2 mode unavailable, "
+              "packet tunnel unaffected)")
     return 0
 
 

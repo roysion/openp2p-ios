@@ -3,23 +3,29 @@
 // Every value here can be overridden from the command line or from CI without
 // touching the project file:
 //
-//   xcodebuild ... TEAM_ID=75863N8TBJ \
-//                    APP_BUNDLE_ID=com.bFTOT.VX5y \
-//                    EXT_BUNDLE_ID=com.bFTOT.VX5y.tunnel \
-//                    APP_GROUP_ID=group.75863N8TBJ.qlxyr6
+//   xcodebuild ... TEAM_ID=77NNLP7P42 \
+//                    APP_BUNDLE_ID=app.meerkat3848.sunstone3531x \
+//                    EXT_BUNDLE_ID=app.meerkat3848.sunstone3531x.tunnel \
+//                    APP_GROUP_ID=group.songzixy.example1
 //
-// The defaults below build an unsigned app with the upstream bundle ids.
-// A purchased signing bundle usually pins all four values: the App ID must match
-// the provisioning profile exactly, and the App Group must be one of the groups
-// listed in that profile (a group that is not in the profile makes codesign fail).
+// The defaults below are the purchased signing bundle currently in use:
+// an iOS *development* certificate, one profile per bundle id, and App Group
+// membership limited to the five groups those profiles list.
+//
+// Note on entitlements: these profiles grant Network Extensions
+// (packet-tunnel-provider) and App Groups, but NOT
+// com.apple.developer.networking.vpn.api. The entitlements files therefore do
+// not request allow-vpn — asking for an entitlement the profile does not carry
+// makes codesign reject the archive. That only affects the IKEv2/system-VPN
+// mode; the packet tunnel extension is fully authorised.
 
-TEAM_ID =
-APP_BUNDLE_ID = cn.openp2p.ios
-EXT_BUNDLE_ID = cn.openp2p.ios.tunnel
-APP_GROUP_ID = group.cn.openp2p.ios
+TEAM_ID = 77NNLP7P42
+APP_BUNDLE_ID = app.meerkat3848.sunstone3531x
+EXT_BUNDLE_ID = app.meerkat3848.sunstone3531x.tunnel
+APP_GROUP_ID = group.songzixy.example1
 
 // Manual signing needs the profile name per target (two profiles: app + appex).
-APP_PROFILE =
-EXT_PROFILE =
+APP_PROFILE = OpenP2P cq xy
+EXT_PROFILE = OpenP2P cq xy Tunnel
 // Any valid code-signing identity; CI overrides it with the imported one.
 CODE_SIGN_IDENTITY_NAME = Apple Development

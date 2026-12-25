@@ -46,11 +46,11 @@ on:
         required: false
         default: ""
       export_method:
-        description: "导出方式"
+        description: "导出方式（开发证书用 development；Ad Hoc 需要发布证书）"
         required: true
-        default: ad-hoc
+        default: development
         type: choice
-        options: [ad-hoc, development, app-store, enterprise]
+        options: [development, ad-hoc, app-store, enterprise]
       strip_extension:
         description: "只签主 App（删除 PlugIns 扩展，一份描述文件即可；IKEv2 + 仅转发可用，扩展组网不可用）填 1"
         required: false
@@ -65,7 +65,12 @@ jobs:
   # their own profile. Used when both profiles are available.
   signed:
     if: ${{ inputs.strip_extension != '1' }}
-    runs-on: macos-15
+    # For public repositories the "macos-15" label resolves to an arm64 runner,
+    # and those are regularly capacity-constrained ("job was not acquired by
+    # Runner ... even after multiple attempts"). macos-15-intel is the x86_64
+    # image and queues far more reliably. Override with the MACOS_RUNNER
+    # repository variable without touching this file.
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-15-intel' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -151,16 +156,41 @@ jobs:
         id: identity
         run: |
           set -euo pipefail
+          # A purchased signing bundle may ship either a distribution identity
+          # ("Apple Distribution" / "iPhone Distribution") or a development one
+          # ("Apple Development" / "iPhone Developer"). Both sign correctly; the
+          # export step only needs to know which flavour it is so ExportOptions
+          # names the matching certificate.
           identity=$(security find-identity -v -p codesigning "$RUNNER_TEMP/app-signing.keychain-db" \
             | awk -F'"' '/Apple Distribution|iPhone Distribution/{print $2; exit}')
+          if [ -z "${identity:-}" ]; then
+            identity=$(security find-identity -v -p codesigning "$RUNNER_TEMP/app-signing.keychain-db" \
+              | awk -F'"' '/Apple Development|iPhone Developer/{print $2; exit}')
+          fi
           if [ -z "${identity:-}" ]; then
             # Fall back to any valid identity in the keychain.
             identity=$(security find-identity -v -p codesigning "$RUNNER_TEMP/app-signing.keychain-db" \
               | awk -F'"' '/[0-9A-F]{40}/{print $2; exit}')
           fi
           [ -n "${identity:-}" ] || { echo "::error::no code-signing identity was imported"; exit 1; }
+
+          # Take the literal certificate type from the identity itself
+          # ("iPhone Developer: Name (TEAM)" -> "iPhone Developer"). Naming the
+          # exact string that is present in the keychain is what keeps
+          # exportArchive from failing with "no signing certificate found".
+          case "$identity" in
+            *:*)
+              cert_type="${identity%%:*}"
+              ;;
+            *)
+              cert_type="$identity"
+              ;;
+          esac
+
           echo "identity=$identity" >> "$GITHUB_OUTPUT"
+          echo "cert_type=$cert_type" >> "$GITHUB_OUTPUT"
           echo "identity can sign: $identity"
+          echo "certificate type : $cert_type"
 
       # ---------------------------------------------------------------- profiles
       # Xcode resolves profiles by UUID, not by file name, so each profile is
@@ -256,7 +286,9 @@ jobs:
       - name: Build the Go framework
         run: |
           chmod +x scripts/build-go.sh
-          ./scripts/build-ios.sh --framework-only
+          # build-ios.sh has no --framework-only mode; calling it here would also
+          # run a full unsigned archive and waste several runner minutes.
+          ./scripts/build-go.sh release
 
       - name: Generate the Xcode project
         run: |
@@ -328,10 +360,12 @@ jobs:
           EXT_PROFILE: ${{ inputs.ext_profile_name || steps.profiles.outputs.tunnel_profile_name }}
           APP_ID_INPUT: ${{ inputs.app_bundle_id }}
           EXT_ID_INPUT: ${{ inputs.ext_bundle_id }}
+          CERT_TYPE: ${{ steps.identity.outputs.cert_type }}
         run: |
           set -euo pipefail
           app_id="${APP_ID_INPUT:-$(grep -E '^APP_BUNDLE_ID' ios/Config/Signing.xcconfig | awk -F'=' '{gsub(/ /,"",$2); print $2}')}"
           ext_id="${EXT_ID_INPUT:-${app_id}.tunnel}"
+          cert_type="${CERT_TYPE:-Apple Distribution}"
 
           cat > build/export.plist <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
@@ -340,7 +374,7 @@ jobs:
           <dict>
             <key>method</key><string>${METHOD}</string>
             <key>signingStyle</key><string>manual</string>
-            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>signingCertificate</key><string>${cert_type}</string>
             <key>teamID</key><string>${TEAM_ID}</string>
             <key>stripSwiftSymbols</key><true/>
             <key>compileBitcode</key><false/>
@@ -372,18 +406,43 @@ jobs:
       - name: Verify the signed bundles
         run: |
           set -euo pipefail
-          APP="$(find build/export -maxdepth 2 -name 'OpenP2P.app' | head -n1)"
-          test -n "$APP" || { echo "::error::no OpenP2P.app in the export"; exit 1; }
-          echo "--- app ---"
-          codesign -dv --verbose=4 "$APP" 2>&1 | grep -E 'Identifier|TeamIdentifier|Authority' || true
-          codesign -d --entitlements :- "$APP" 2>/dev/null | grep -A2 -E 'application-groups|networking' || true
+          # exportArchive writes a .ipa, not a loose .app, so unzip first.
+          IPA="$(find build/export -maxdepth 1 -name '*.ipa' | head -n1)"
+          test -n "$IPA" || { echo "::error::no .ipa in build/export"; ls -la build/export; exit 1; }
+          echo "ipa: $IPA ($(du -h "$IPA" | awk '{print $1}'))"
+
+          rm -rf build/verify && mkdir -p build/verify
+          unzip -q "$IPA" -d build/verify
+          APP="$(find build/verify -maxdepth 2 -name 'OpenP2P.app' | head -n1)"
+          test -n "$APP" || { echo "::error::no OpenP2P.app inside the ipa"; find build/verify -maxdepth 3 | head -50; exit 1; }
+          echo "app: $APP"
+
+          inspect() {
+            local bin="$1"
+            echo "--- $bin ---"
+            codesign -dv --verbose=4 "$bin" 2>&1 | grep -E 'Identifier|TeamIdentifier|Authority' || true
+            codesign -d --entitlements :- "$bin" 2>&1 | sed -n '1,60p' || true
+            codesign --verify --strict --verbose=2 "$bin"
+          }
+
+          inspect "$APP"
+          ENT="$(codesign -d --entitlements :- "$APP" 2>&1 || true)"
+          echo "$ENT" | grep -q 'packet-tunnel-provider' \
+            || { echo "::error::app signature lacks packet-tunnel-provider"; exit 1; }
+
+          seen=0
           for appex in "$APP"/PlugIns/*.appex; do
             [ -d "$appex" ] || continue
-            echo "--- $appex ---"
-            codesign -dv --verbose=4 "$appex" 2>&1 | grep -E 'Identifier|TeamIdentifier' || true
-            codesign --verify --deep --strict --verbose=2 "$appex"
+            seen=$((seen + 1))
+            inspect "$appex"
+            AENT="$(codesign -d --entitlements :- "$appex" 2>&1 || true)"
+            echo "$AENT" | grep -q 'packet-tunnel-provider' \
+              || { echo "::error::$appex lacks packet-tunnel-provider"; exit 1; }
           done
+          [ "$seen" -ge 1 ] || { echo "::error::the ipa has no PlugIns/*.appex"; exit 1; }
+
           codesign --verify --deep --strict --verbose=2 "$APP"
+          echo "signature verification OK ($seen extension bundle(s))"
 
       - name: Package ipa
         id: package
@@ -429,7 +488,12 @@ jobs:
   # drop entitlements they do not know.
   signed-single:
     if: ${{ inputs.strip_extension == '1' }}
-    runs-on: macos-15
+    # For public repositories the "macos-15" label resolves to an arm64 runner,
+    # and those are regularly capacity-constrained ("job was not acquired by
+    # Runner ... even after multiple attempts"). macos-15-intel is the x86_64
+    # image and queues far more reliably. Override with the MACOS_RUNNER
+    # repository variable without touching this file.
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-15-intel' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
