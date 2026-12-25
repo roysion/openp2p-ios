@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -57,16 +58,42 @@ func IOSRun(baseDir, token string, shareBandwidth, logLevel int) error {
 	iosStarting = true
 	iosRunMtx.Unlock()
 
+	// Every early return below has to clear iosStarting, otherwise the next
+	// attempt is answered with "already starting" forever.
+	fail := func(err error) error {
+		iosRunMtx.Lock()
+		iosStarting = false
+		iosLastErr = err.Error()
+		iosRunMtx.Unlock()
+		return err
+	}
+
 	if baseDir == "" {
-		return errors.New("baseDir required")
+		return fail(errors.New("baseDir required"))
 	}
 	if err := os.MkdirAll(baseDir, 0o755); err != nil {
-		return fmt.Errorf("mkdir baseDir: %w", err)
+		return fail(fmt.Errorf("mkdir baseDir: %w", err))
 	}
 	ResetIOSTun()
 	ResetBandwidth()
 
 	go func() {
+		// A panic anywhere in the core aborts the whole extension process, and
+		// iOS reports that as "the tunnel went away" with nothing attached. Catch
+		// it, log it with the stack, and report it through iosLastErr so the app
+		// can show the sentence instead of a bare "未连接".
+		defer func() {
+			if r := recover(); r != nil {
+				iosRunMtx.Lock()
+				iosStarting = false
+				iosRunning = false
+				iosLastErr = fmt.Sprintf("core panic: %v", r)
+				iosRunMtx.Unlock()
+				if gLog != nil {
+					gLog.e("PANIC in the core: %v\n%s", r, debug.Stack())
+				}
+			}
+		}()
 		n := RunAsModule(baseDir, token, shareBandwidth, logLevel)
 		iosRunMtx.Lock()
 		iosStarting = false

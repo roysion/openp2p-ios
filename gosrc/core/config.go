@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -399,7 +400,14 @@ type NetworkConfig struct {
 }
 
 func parseParams(subCommand string, cmd string) {
-	fset := flag.NewFlagSet(subCommand, flag.ExitOnError)
+	// ContinueOnError, never ExitOnError. An undefined flag under ExitOnError
+	// calls os.Exit(2), and on iOS the argument vector is not ours: the system
+	// starts an app extension with its own switches (-AppleLanguages,
+	// -AppleLocale, -NSTreatUnknownArgumentsAsOpen ...). The first of those
+	// killed the tunnel extension before the core had written a single log line,
+	// which read exactly like "the tunnel silently drops to disconnected".
+	fset := flag.NewFlagSet(subCommand, flag.ContinueOnError)
+	fset.SetOutput(io.Discard)
 	installPath := fset.String("installpath", "", "custom install path")
 	serverHost := fset.String("serverhost", "api.openp2p.cn", "server host ")
 	insecure := fset.Bool("insecure", false, "not verify TLS certificate")
@@ -424,15 +432,20 @@ func parseParams(subCommand string, cmd string) {
 	newconfig := fset.Bool("newconfig", false, "not load existing config.json")
 	logLevel := fset.Int("loglevel", 1, "0:debug 1:info 2:warn 3:error")
 	maxLogSize := fset.Int("maxlogsize", 1024*1024, "default 1MB")
-	if cmd == "" {
-		if subCommand == "" { // no subcommand
-			fset.Parse(os.Args[1:])
-		} else {
-			fset.Parse(os.Args[2:])
-		}
-	} else {
-		args := strings.Split(cmd, " ")
-		fset.Parse(args)
+	switch {
+	case cmd != "":
+		_ = fset.Parse(strings.Split(cmd, " "))
+	case isMobile():
+		// Mobile hosts are launched by the OS with their own command line, so
+		// there is nothing of ours in it to parse. Whatever the system put there
+		// must never be interpreted as our flags.
+		_ = fset.Parse(nil)
+	case len(os.Args) < 2:
+		_ = fset.Parse(nil)
+	case subCommand == "": // no subcommand
+		_ = fset.Parse(os.Args[1:])
+	default:
+		_ = fset.Parse(os.Args[2:])
 	}
 
 	config := AppConfig{Enabled: 1}

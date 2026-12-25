@@ -83,14 +83,21 @@ func RunAsModule(baseDir string, token string, bw int, logLevel int) *P2PNetwork
 	rand.Seed(time.Now().UnixNano())
 	os.Chdir(baseDir) // for system service
 	gLog = NewLogger(baseDir, ProductName, LvINFO, 1024*1024, LogFile|LogConsole)
+	// Step markers: if the host process dies before the first of these appears,
+	// the failure is above the core. If it stops between two of them, that is
+	// the exact call to look at - without them a dead extension leaves an empty
+	// log file and no way to tell how far it got.
+	gLog.i("ios: logger ready baseDir=%s pid=%d", baseDir, os.Getpid())
 
 	parseParams("", "")
+	gLog.i("ios: params parsed node=%s server=%s:%d", gConf.Network.Node, gConf.Network.ServerHost, gConf.Network.ServerPort)
 
 	n, err := strconv.ParseUint(token, 10, 64)
 	if err == nil && n > 0 {
 		gConf.setToken(n)
 	}
 	if n <= 0 && gConf.Network.Token == 0 { // not input token
+		gLog.e("ios: no token, refusing to start")
 		return nil
 	}
 	// gLog.setLevel(LogLevel(logLevel))
@@ -100,10 +107,12 @@ func RunAsModule(baseDir string, token string, bw int, logLevel int) *P2PNetwork
 	gLog.i("node=%s, serverHost=%s, serverPort=%d", gConf.Network.Node, gConf.Network.ServerHost, gConf.Network.ServerPort)
 
 	P2PNetworkInstance()
+	gLog.i("ios: connecting to the control server")
 	if ok := GNetwork.Connect(30000); !ok {
 		gLog.e("P2PNetwork login error")
 		return nil
 	}
+	gLog.i("ios: online")
 	// gLog.i("waiting for connection...")
 	return GNetwork
 }

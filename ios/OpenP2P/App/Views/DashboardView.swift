@@ -23,7 +23,10 @@ struct DashboardView: View {
                         }
                         UpdateCardView()
                         hero
-                        if !isConnected, let failure = model.tunnelFailure {
+                        // Not gated on `!isConnected`: the interface can be up
+                        // while the core never logged in, and that is exactly
+                        // the case the card exists to explain.
+                        if let failure = model.tunnelFailure {
                             failureCard(failure)
                         }
                         TrafficCard()

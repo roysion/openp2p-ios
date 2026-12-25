@@ -1,6 +1,7 @@
 package openp2p
 
 import (
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -53,15 +54,28 @@ type logger struct {
 
 func NewLogger(path string, filePrefix string, level LogLevel, maxLogSize int64, mode int) *logger {
 	logdir := filepath.Join(path, "log")
-	if err := os.MkdirAll(logdir, 0755); err != nil && mode&LogFile != 0 {
-		return nil
-	}
 	logFilePath := filepath.Join(logdir, filePrefix+logFileNames)
-	f, err := os.OpenFile(logFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil && mode&LogFile != 0 {
-		log.Fatal(err)
+
+	// A logging failure must never terminate the host process. This runs inside
+	// an iOS Network Extension, where os.Exit kills the tunnel with no crash
+	// report, no stopTunnel callback and no log file - the exact shape of a
+	// connect that silently drops to "disconnected". Degrade to console output
+	// instead and keep going.
+	var f *os.File
+	if mode&LogFile != 0 {
+		if err := os.MkdirAll(logdir, 0755); err != nil {
+			mode &^= LogFile
+		} else if opened, err := os.OpenFile(logFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err != nil {
+			mode &^= LogFile
+		} else {
+			f = opened
+		}
 	}
-	stdLog := log.New(f, "", log.LstdFlags|log.Lmicroseconds)
+	var fileOut io.Writer = io.Discard
+	if f != nil {
+		fileOut = f
+	}
+	stdLog := log.New(fileOut, "", log.LstdFlags|log.Lmicroseconds)
 	le := "\n"
 	if runtime.GOOS == "windows" {
 		le = "\r\n"
@@ -96,15 +110,21 @@ func (l *logger) setMode(mode int) {
 
 func (l *logger) close() {
 	l.checkFileRunning = false
-	l.files.Close()
+	if l.files != nil {
+		l.files.Close()
+	}
 }
 
 func (l *logger) checkFile() {
 	if l.maxLogSize.Load() <= 0 {
 		return
 	}
+	if l.files == nil {
+		return
+	}
 	l.checkFileRunning = true
 	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
 	for l.checkFileRunning {
 		select {
 		case <-ticker.C:
@@ -115,27 +135,39 @@ func (l *logger) checkFile() {
 			if f.Size() <= l.maxLogSize.Load() {
 				continue
 			}
-			l.mtx.Lock()
-			l.files.Close()
-			fname := f.Name()
-			backupPath := filepath.Join(l.logDir, fname+".0")
-			err := os.Remove(backupPath)
-			if err != nil {
-				log.Println("remove openp2p.log0 error:", err)
-			}
-			if err = os.Rename(filepath.Join(l.logDir, fname), backupPath); err != nil {
-				log.Println("rename openp2p.log error:", err)
-			}
-			if newFile, e := os.OpenFile(filepath.Join(l.logDir, fname), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); e == nil {
-
-				l.logger.SetOutput(newFile)
-				l.files = newFile
-				l.mtx.Unlock()
-			}
+			l.rotate(f.Name())
 		case <-time.After(time.Second * 1):
 		}
 
 	}
+}
+
+// rotate is its own function so the write mutex is released on every path. It
+// used to be unlocked only when reopening the file succeeded, so a single
+// rotation failure froze the logger - and with it every goroutine that logs -
+// for the rest of the process lifetime.
+func (l *logger) rotate(fname string) {
+	l.mtx.Lock()
+	defer l.mtx.Unlock()
+	if l.files != nil {
+		l.files.Close()
+	}
+	backupPath := filepath.Join(l.logDir, fname+".0")
+	if err := os.Remove(backupPath); err != nil && !os.IsNotExist(err) {
+		log.Println("remove log backup error:", err)
+	}
+	if err := os.Rename(filepath.Join(l.logDir, fname), backupPath); err != nil {
+		log.Println("rename log error:", err)
+	}
+	newFile, err := os.OpenFile(filepath.Join(l.logDir, fname), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		// Keep logging somewhere: dropping to discard would silence the process.
+		l.logger.SetOutput(io.Discard)
+		l.files = nil
+		return
+	}
+	l.logger.SetOutput(newFile)
+	l.files = newFile
 }
 
 func (l *logger) Printf(level LogLevel, format string, params ...interface{}) {
