@@ -198,14 +198,32 @@ func (c *Config) retryAllApp() {
 	})
 }
 
+// sdwanTunnelNum is the tunnel count every SDWAN membership app has to carry.
+//
+// retryAllMemApp drops any app whose tunnelNum differs from sdwan.TunnelNum, so
+// the two creation paths (ConnectNode and the server's SaveMemApp push) and both
+// mismatch checks have to read the same number. They did not: ConnectNode
+// hard-coded 2 while the membership pushes 3, so every retry deleted the app -
+// and for a peer whose node id is larger than ours (the side that is never
+// allowed to call ConnectNode) nothing ever rebuilt it. The app simply stayed
+// gone, which is a peer that keeps showing as online in the console while every
+// packet addressed to it is dropped.
+func sdwanTunnelNum() int {
+	if n := int(gConf.sdwan.TunnelNum); n > 2 {
+		return n
+	}
+	return 2
+}
+
 func (c *Config) retryAllMemApp() {
 	GNetwork.apps.Range(func(id, i interface{}) bool {
 		app := i.(*p2pApp)
 		if app.config.SrcPort != 0 {
 			return true
 		}
-		if app.tunnelNum != int(gConf.sdwan.TunnelNum) {
-			gLog.d("memapp %s tunnelNum changed from %d to %d, delete it and not retry", app.config.LogPeerNode(), app.tunnelNum, gConf.sdwan.TunnelNum)
+		if want := sdwanTunnelNum(); app.tunnelNum != want {
+			gLog.i("memapp %s tunnelNum %d -> %d, deleting so it can be rebuilt",
+				app.config.LogPeerNode(), app.tunnelNum, want)
 			GNetwork.DeleteApp(app.config)
 			return true
 		}

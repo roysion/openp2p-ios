@@ -93,8 +93,8 @@ func handlePush(subType uint16, msg []byte) error {
 		var app *p2pApp
 		if appok {
 			app = existApp.(*p2pApp)
-			if app.tunnelNum != int(req.TunnelNum) {
-				gLog.d("memapp tunnelNum changed from %d to %d", app.tunnelNum, req.TunnelNum)
+			if want := sdwanTunnelNum(); app.tunnelNum != want {
+				gLog.d("memapp tunnelNum %d -> %d", app.tunnelNum, want)
 				GNetwork.DeleteApp(app.config)
 				app = nil
 			}
@@ -125,11 +125,7 @@ func handlePush(subType uint16, msg []byte) error {
 				key: req.AppKey,
 			}
 			app.PreCalcKeyBytes()
-			tunnelNum := 2
-			if req.TunnelNum > uint32(tunnelNum) {
-				tunnelNum = int(req.TunnelNum)
-			}
-			app.Init(tunnelNum)
+			app.Init(sdwanTunnelNum())
 			app.relayMode[req.RelayIndex] = req.RelayMode
 			app.hbTime[req.RelayIndex] = time.Now()
 			app.SetTunnel(existTunnel, int(req.RelayIndex))

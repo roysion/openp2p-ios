@@ -408,7 +408,16 @@ func (pn *P2PNetwork) AddApp(config AppConfig) error {
 	if config.SrcPort == 0 {
 		app.id = NodeNameToID(config.PeerNode)
 	}
+	// A SDWAN app has to carry the membership's tunnel count. retryAllMemApp
+	// deletes any app whose tunnelNum differs from sdwan.TunnelNum, and this used
+	// to hard-code 2 while the membership pushes 3 - so every retry dropped the
+	// app and the next ConnectNode rebuilt it from zero. That is a full tunnel
+	// teardown every couple of minutes, with the peer unreachable in between and
+	// nothing able to stay up long enough to carry a ping.
 	tunnelNum := 2
+	if config.SrcPort == 0 {
+		tunnelNum = sdwanTunnelNum()
+	}
 
 	app.Init(tunnelNum)
 	if _, ok := pn.msgMap.Load(NodeNameToID(config.PeerNode)); !ok {

@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -239,17 +240,30 @@ func isBroadcastOrMulticast(ipUint32 uint32, subnet *net.IPNet) bool {
 	return ipUint32 == 0xffffffff || (ipUint32>>28 == 0xe) // 225.255.255.255/32, 224.0.0.0/4
 }
 
+// Route failures used to be dev-level only, so "the tunnel is up and nothing
+// answers" looked identical to "no packet ever left the phone". Count them and
+// surface one line per 200, which is enough to tell the two apart from a log
+// without flooding it.
+var (
+	routeMissInternal atomic.Uint64
+	routeMissApp      atomic.Uint64
+)
+
 func (s *p2pSDWAN) routeTunPacket(p []byte, head *PacketHeader) {
 	var node *sdwanNode
+	dst := net.IP{byte(head.dst >> 24), byte(head.dst >> 16), byte(head.dst >> 8), byte(head.dst)}
 	// v, ok := s.routes.Load(ih.dst)
 	v, ok := s.internalRoute.Load(head.dst)
 	if !ok || v == nil {
 		if isBroadcastOrMulticast(head.dst, s.subnet) {
-			gLog.dev("multicast ip=%s", net.IP{byte(head.dst >> 24), byte(head.dst >> 16), byte(head.dst >> 8), byte(head.dst)}.String())
+			gLog.dev("multicast ip=%s", dst.String())
 			GNetwork.WriteBroadcast(p)
 			return
 		}
-		gLog.dev("internalRoute not found ip:%s", net.IP{byte(head.dst >> 24), byte(head.dst >> 16), byte(head.dst >> 8), byte(head.dst)}.String())
+		if n := routeMissInternal.Add(1); n%200 == 1 {
+			gLog.w("sdwan: no route for %s, %d packets dropped so far", dst.String(), n)
+		}
+		gLog.dev("internalRoute not found ip:%s", dst.String())
 		return
 	} else {
 		node = v.(*sdwanNode)
@@ -257,6 +271,10 @@ func (s *p2pSDWAN) routeTunPacket(p []byte, head *PacketHeader) {
 
 	err := GNetwork.WriteNode(node.id, p)
 	if err != nil {
+		if n := routeMissApp.Add(1); n%200 == 1 {
+			gLog.w("sdwan: route %s -> %s has no live app, %d packets dropped so far: %s",
+				dst.String(), node.name, n, err)
+		}
 		gLog.dev("write packet to %s fail: %s", node.name, err)
 	}
 }

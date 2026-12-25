@@ -894,12 +894,24 @@ func (t *P2PTunnel) handleNodeDataMP(head *openP2PHeader, body []byte) {
 	// TODO: reorder write tun
 	fromNodeID := binary.LittleEndian.Uint64(body[:8])
 	seq := binary.LittleEndian.Uint64(body[8:16])
-	i, ok := GNetwork.apps.Load(fromNodeID)
-	if !ok {
+	// The id in the packet is the one the sender registered with the server. Our
+	// SDWAN apps are keyed by NodeNameToID(peerName), a locally computed CRC64,
+	// and the two only coincide when the name the membership carries is exactly
+	// the name the peer registered under. A renamed node, or a name the server
+	// suffixed, breaks that - and then every inbound packet is dropped with
+	// "peer not found" while outbound still works, which reads on the phone as a
+	// tunnel that connects and never answers. The tunnel the packet arrived on
+	// knows which peer terminated it, so prefer that over dropping the data.
+	var app *p2pApp
+	if i, ok := GNetwork.apps.Load(fromNodeID); ok {
+		app = i.(*p2pApp)
+	} else {
+		app = GNetwork.findApp(&AppConfig{PeerNode: t.config.PeerNode})
+	}
+	if app == nil {
 		gLog.e("handleNodeDataMP peer not found,from=%s nodeID=%d, seq=%d", t.config.LogPeerNode(), fromNodeID, seq)
 		return
 	}
-	app := i.(*p2pApp)
 	// ndmp := NodeDataMPHeader{fromNodeID: gConf.Network.nodeID, seq: seq}
 	app.handleNodeDataMP(seq, body[16:], t)
 
