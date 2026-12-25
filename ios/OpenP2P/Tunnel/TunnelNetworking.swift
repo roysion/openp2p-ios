@@ -48,6 +48,7 @@ enum TunnelNetworking {
         case badGateway(String)
         case selfNotFound(String)
         case noIPv4Address
+        case addressOutsideSubnet(String, String)
 
         var errorDescription: String? {
             switch self {
@@ -55,6 +56,8 @@ enum TunnelNetworking {
             case .badGateway(let g): return "网关格式不正确: \(g)"
             case .selfNotFound(let n): return "SDWAN 成员列表中找不到本节点: \(n)"
             case .noIPv4Address: return "无法从网关推导虚拟网段"
+            case .addressOutsideSubnet(let ip, let subnet):
+                return "本节点虚拟 IP \(ip) 不在网关网段 \(subnet) 内"
             }
         }
     }
@@ -69,6 +72,21 @@ enum TunnelNetworking {
         ipv4.excludedRoutes = [NEIPv4Route.default()]
         settings.ipv4Settings = ipv4
         settings.mtu = NSNumber(value: max(1280, min(mtu, 1500)))
+        return settings
+    }
+
+    /// The last resort before giving up: one host address and no routes in
+    /// either direction. `setTunnelNetworkSettings` accepts this on every iOS
+    /// version the client supports, so a rejection here means the problem is the
+    /// provider itself (entitlement, extension install, system state) rather
+    /// than the route table we built.
+    static func minimalSettings(mtu: Int = 1420) -> NEPacketTunnelNetworkSettings {
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "10.7.0.1")
+        let ipv4 = NEIPv4Settings(addresses: ["10.7.0.2"], subnetMasks: ["255.255.255.255"])
+        ipv4.includedRoutes = []
+        ipv4.excludedRoutes = []
+        settings.ipv4Settings = ipv4
+        settings.mtu = NSNumber(value: max(1280, min(mtu, 1420)))
         return settings
     }
 
@@ -87,13 +105,29 @@ enum TunnelNetworking {
         guard let me = nodes.first(where: { $0.name == nodeName }) else {
             throw BuildError.selfNotFound(nodeName)
         }
+        // The system rejects an interface whose own address sits outside the
+        // mask it was given, and reports that as a generic settings failure with
+        // no indication of which value was wrong. When the membership hands us an
+        // address the gateway mask does not cover, narrow the mask to a /32 for
+        // this node instead of failing the whole tunnel - the route table still
+        // brings the subnet in, and the interface stays valid.
+        let addressOutsideSubnet: Bool
+        if let selfAddress = CIDR.parseIPv4(me.ip) {
+            addressOutsideSubnet = CIDR(address: selfAddress, prefix: subnet.prefix) != subnet
+        } else {
+            addressOutsideSubnet = true
+        }
+        if addressOutsideSubnet {
+            TunnelDiagnostics.log("ext", "node address \(me.ip) is outside \(subnet.description)"
+                                  + "; using a host mask for the interface", profileID: nil)
+        }
+        let interfaceMask = addressOutsideSubnet ? "255.255.255.255" : subnet.maskDotted
 
         let mtu = max(1280, min(cfg.mtu ?? 1420, 1420))
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: gateway)
         settings.mtu = NSNumber(value: mtu)
 
-        let ipv4 = NEIPv4Settings(addresses: [me.ip],
-                                  subnetMasks: [subnet.maskDotted])
+        let ipv4 = NEIPv4Settings(addresses: [me.ip], subnetMasks: [interfaceMask])
         var included: [String] = [subnet.description]
         var excluded: [String] = []
 

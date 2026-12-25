@@ -444,4 +444,59 @@ struct TunnelConfig: Codable, Hashable {
     /// Keep the tunnel interface up even when no SDWAN membership exists, so
     /// loopback port forwards keep working. Interface routes stay empty.
     var portForwardOnlyFallback: Bool = true
+
+    /// Lenient like every other persisted model here. Synthesized decoding
+    /// demands every non-optional key, and `portForwardOnlyFallback` is exactly
+    /// the kind of field an older or newer build may not have written - a missing
+    /// key there would abort the whole tunnel start with a generic
+    /// "missing configuration" that names nothing.
+    enum CodingKeys: String, CodingKey {
+        case profileID, baseDir, token, nodeName, serverHost, serverPort
+        case shareBandwidth, logLevel, ipv6Translation, portForwardOnlyFallback
+    }
+
+    init(profileID: UUID, baseDir: String, token: String, nodeName: String,
+         serverHost: String, serverPort: Int, shareBandwidth: Int, logLevel: Int,
+         ipv6Translation: Bool?, portForwardOnlyFallback: Bool = true) {
+        self.profileID = profileID
+        self.baseDir = baseDir
+        self.token = token
+        self.nodeName = nodeName
+        self.serverHost = serverHost
+        self.serverPort = serverPort
+        self.shareBandwidth = shareBandwidth
+        self.logLevel = logLevel
+        self.ipv6Translation = ipv6Translation
+        self.portForwardOnlyFallback = portForwardOnlyFallback
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // `profileID` and `baseDir` are the two fields nothing can be defaulted:
+        // without them there is no directory to boot the core in.
+        profileID = try c.decode(UUID.self, forKey: .profileID)
+        baseDir = try c.decode(String.self, forKey: .baseDir)
+        token = (try? c.decode(String.self, forKey: .token)) ?? ""
+        nodeName = (try? c.decode(String.self, forKey: .nodeName)) ?? ""
+        serverHost = (try? c.decode(String.self, forKey: .serverHost)) ?? Profile.defaultServerHost
+        serverPort = (try? c.decode(Int.self, forKey: .serverPort)) ?? Profile.defaultServerPort
+        shareBandwidth = (try? c.decode(Int.self, forKey: .shareBandwidth)) ?? 10
+        logLevel = (try? c.decode(Int.self, forKey: .logLevel)) ?? 1
+        ipv6Translation = try? c.decodeIfPresent(Bool.self, forKey: .ipv6Translation)
+        portForwardOnlyFallback = (try? c.decode(Bool.self, forKey: .portForwardOnlyFallback)) ?? true
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(profileID, forKey: .profileID)
+        try c.encode(baseDir, forKey: .baseDir)
+        try c.encode(token, forKey: .token)
+        try c.encode(nodeName, forKey: .nodeName)
+        try c.encode(serverHost, forKey: .serverHost)
+        try c.encode(serverPort, forKey: .serverPort)
+        try c.encode(shareBandwidth, forKey: .shareBandwidth)
+        try c.encode(logLevel, forKey: .logLevel)
+        try c.encodeIfPresent(ipv6Translation, forKey: .ipv6Translation)
+        try c.encode(portForwardOnlyFallback, forKey: .portForwardOnlyFallback)
+    }
 }

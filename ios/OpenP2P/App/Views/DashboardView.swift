@@ -23,6 +23,9 @@ struct DashboardView: View {
                         }
                         UpdateCardView()
                         hero
+                        if !isConnected, let failure = model.tunnelFailure {
+                            failureCard(failure)
+                        }
                         TrafficCard()
                         stats
                         if !snapshot.peers.isEmpty {
@@ -307,6 +310,36 @@ struct DashboardView: View {
             Text(message)
                 .font(.system(size: 12))
                 .foregroundStyle(.white.opacity(0.5))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard(padding: 14)
+    }
+
+    /// The extension writes its own verdict into the App Group, because a
+    /// provider that dies after launch reports nothing to `startVPNTunnel`. This
+    /// card is that verdict: without it the screen says "未连接" and nothing else.
+    private func failureCard(_ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "xmark.octagon.fill")
+                    .font(.system(size: 11))
+                Text(L10n.s("上次连接失败", "Last attempt failed"))
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+            }
+            .foregroundStyle(Theme.danger)
+
+            Text(text)
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.75))
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+
+            Text(L10n.s("完整过程在「日志」页，含扩展侧的每一步。",
+                        "The full trace is on the Logs screen, including every extension step."))
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.4))
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)

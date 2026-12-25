@@ -14,7 +14,13 @@ import Combine
 final class TunnelController: NSObject, ObservableObject {
 
     @Published private(set) var status: NEVPNStatus = .invalid
+    /// Set by the calls in this file that can fail synchronously.
     @Published private(set) var lastError: String?
+    /// Why the *extension* refused to stay up, read back from the shared
+    /// diagnostics file. `startVPNTunnel` reports nothing when the provider
+    /// fails after being launched, so this file is the only channel that
+    /// explains a connect that turns into `.disconnected` two seconds later.
+    @Published private(set) var lastFailure: String?
 
     private var manager: NETunnelProviderManager?
     private var cancellables: Set<AnyCancellable> = []
@@ -53,15 +59,40 @@ final class TunnelController: NSObject, ObservableObject {
 
     // MARK: - Preferences
 
-    func refresh() async {
+    func refresh(profileID: UUID?) async {
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-            manager = managers.first
+            manager = Self.matchingManager(in: managers)
             status = manager?.connection.status ?? .disconnected
+            refreshFailure(profileID: profileID)
         } catch {
             lastError = error.localizedDescription
             status = .invalid
+            TunnelDiagnostics.log("app", "loadAllFromPreferences failed: \(TunnelDiagnostics.describe(error))",
+                                  profileID: profileID)
         }
+    }
+
+    /// Picks the manager that points at this app's extension. `loadAllFromPreferences`
+    /// only returns packet-tunnel managers, but a leftover entry from an older
+    /// build can point at a different `providerBundleIdentifier`; starting that
+    /// one asks the system for an extension that is not in this bundle, and the
+    /// connection dies without ever reaching our code.
+    private static func matchingManager(in managers: [NETunnelProviderManager]) -> NETunnelProviderManager? {
+        let wanted = AppGroup.tunnelBundleIdentifier
+        let matching = managers.filter {
+            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == wanted
+        }
+        return matching.first ?? managers.first
+    }
+
+    /// Reloads the extension's own failure note. Cheap enough to poll from the
+    /// two-second status tick, and polling is what makes it show up without any
+    /// help from NetworkExtension.
+    func refreshFailure(profileID: UUID?) {
+        guard let profileID else { return }
+        let failure = TunnelDiagnostics.lastFailure(profileID: profileID)
+        if failure != lastFailure { lastFailure = failure }
     }
 
     // MARK: - Start / stop
@@ -76,14 +107,50 @@ final class TunnelController: NSObject, ObservableObject {
             return
         }
         lastError = nil
+        // The previous attempt's verdict does not describe this one.
+        TunnelDiagnostics.clearFailure(profileID: profile.id)
+        lastFailure = nil
+        TunnelDiagnostics.log("app", "connect requested profile=\(profile.id.uuidString) node=\(profile.nodeName) "
+                              + "extension=\(AppGroup.tunnelBundleIdentifier) "
+                              + "appGroup=\(AppGroup.hasContainer ? "ok" : "NIL")",
+                              profileID: profile.id)
         do {
             let manager = try await installManager(profile: profile, token: token)
             self.manager = manager
+            TunnelDiagnostics.log("app", "starting tunnel", profileID: profile.id)
             try manager.connection.startVPNTunnel()
             status = manager.connection.status
+            TunnelDiagnostics.log("app", "startVPNTunnel returned, status=\(Self.statusName(status))",
+                                  profileID: profile.id)
+            verifyExtensionLaunched(profileID: profile.id)
         } catch {
-            // Missing entitlement / user denied the VPN profile lands here.
-            lastError = error.localizedDescription
+            let text = Self.describe(error)
+            lastError = text
+            TunnelDiagnostics.log("app", "FATAL startVPNTunnel threw: \(text)", profileID: profile.id)
+            TunnelDiagnostics.recordFailure("启动失败: \(text)", profileID: profile.id)
+        }
+    }
+
+    /// `startVPNTunnel` succeeds even when the provider never runs: the system
+    /// launches the extension, it crashes on load, and the status slides from
+    /// `.connecting` to `.disconnected` without a single callback. The trace can
+    /// tell those apart - the app already wrote its own line, so the absence of
+    /// an `enter` line from the extension means our code never executed.
+    private func verifyExtensionLaunched(profileID: UUID) {
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard let self else { return }
+            guard self.status == .disconnected || self.status == .invalid else {
+                self.refreshFailure(profileID: profileID)
+                return
+            }
+            let trace = TunnelDiagnostics.tail(profileID: profileID, maxBytes: 16 * 1024)
+            if !trace.contains("startTunnel enter") {
+                let text = "扩展没有启动：诊断里没有 startTunnel 记录。可能是扩展签名/嵌入异常，或系统在启动前就杀掉了它"
+                TunnelDiagnostics.log("app", "FATAL \(text)", profileID: profileID)
+                TunnelDiagnostics.recordFailure(text, profileID: profileID)
+            }
+            self.refreshFailure(profileID: profileID)
         }
     }
 
@@ -110,10 +177,21 @@ final class TunnelController: NSObject, ObservableObject {
 
     private func installManager(profile: Profile, token: String) async throws -> NETunnelProviderManager {
         let existing = try await NETunnelProviderManager.loadAllFromPreferences()
-        let manager = existing.first ?? NETunnelProviderManager()
+        let wanted = AppGroup.tunnelBundleIdentifier
+        let ours = existing.filter {
+            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == wanted
+        }
+        // Keep exactly one of our own configurations; a second one is what made
+        // the system raise two VPN rows and pick the dead one.
+        for duplicate in ours.dropFirst() {
+            duplicate.isEnabled = false
+            try? await duplicate.saveToPreferences()
+            try? await duplicate.removeFromPreferences()
+        }
+        let manager = ours.first ?? NETunnelProviderManager()
 
         let proto = NETunnelProviderProtocol()
-        proto.providerBundleIdentifier = AppGroup.tunnelBundleIdentifier
+        proto.providerBundleIdentifier = wanted
         proto.serverAddress = profile.serverHost
         proto.username = profile.nodeName
         proto.providerConfiguration = ["config": try Self.configString(profile: profile, token: token)]
@@ -129,6 +207,7 @@ final class TunnelController: NSObject, ObservableObject {
 
         try await manager.saveToPreferences()
         try await manager.loadFromPreferences()
+        TunnelDiagnostics.log("app", "preferences saved (reused=\(ours.first != nil))", profileID: profile.id)
         return manager
     }
 
@@ -169,6 +248,47 @@ final class TunnelController: NSObject, ObservableObject {
             } catch {
                 continuation.resume(returning: nil)
             }
+        }
+    }
+
+    // MARK: - Error text
+
+    /// `NEVPNError` has five cases and the raw message is unhelpful; spell out
+    /// what each one means, because they need different fixes.
+    static func describe(_ error: Error) -> String {
+        let ns = error as NSError
+        var text = "\(ns.localizedDescription) (\(ns.domain) \(ns.code))"
+        if ns.domain == NEVPNErrorDomain,
+           let code = NEVPNError.Code(rawValue: ns.code) {
+            switch code {
+            case .configurationInvalid:
+                text += " — VPN 配置无效"
+            case .configurationDisabled:
+                text += " — VPN 配置被禁用"
+            case .connectionFailed:
+                text += " — 系统没能建立连接（扩展可能已崩溃）"
+            case .configurationStale:
+                text += " — VPN 配置过期，需重新保存"
+            case .configurationReadWriteFailed:
+                text += " — 读写 VPN 配置失败"
+            case .configurationUnknown:
+                text += " — 未知配置错误"
+            @unknown default:
+                break
+            }
+        }
+        return text
+    }
+
+    static func statusName(_ status: NEVPNStatus) -> String {
+        switch status {
+        case .invalid: return "invalid"
+        case .disconnected: return "disconnected"
+        case .connecting: return "connecting"
+        case .connected: return "connected"
+        case .reasserting: return "reasserting"
+        case .disconnecting: return "disconnecting"
+        @unknown default: return "unknown(\(status.rawValue))"
         }
     }
 }

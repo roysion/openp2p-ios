@@ -34,6 +34,15 @@ enum AppGroup {
         return url
     }
 
+    /// False when the group container could not be resolved, which means the
+    /// entitlement is missing or the identifier it carries does not match the
+    /// profile. That is fatal for the extension: it would be handed a
+    /// `baseDir` path inside the *app's* private data container and could never
+    /// create it. Both sides record the answer so the reason is visible.
+    static var hasContainer: Bool {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: identifier) != nil
+    }
+
     static func profileDirectory(_ profileID: UUID) -> URL {
         let dir = container.appendingPathComponent(profileID.uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

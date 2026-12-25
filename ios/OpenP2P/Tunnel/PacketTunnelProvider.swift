@@ -22,6 +22,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let flowToGoQueue = DispatchQueue(label: "cn.openp2p.ios.pump.flow2go", qos: .userInitiated)
     private let goToFlowQueue = DispatchQueue(label: "cn.openp2p.ios.pump.go2flow", qos: .userInitiated)
     private let configQueue = DispatchQueue(label: "cn.openp2p.ios.config", qos: .utility)
+    // Booting the core plus waiting for the first membership push both block.
+    // `startTunnel` arrives on the main thread and the system expects the
+    // network settings to be configured promptly, so the whole boot runs here
+    // and only the two system callbacks hop back.
+    private let bootQueue = DispatchQueue(label: "cn.openp2p.ios.boot", qos: .userInitiated)
     // Settings are applied on their own serial queue: the membership watch loop
     // blocks on a Go channel, so dispatching back onto configQueue would deadlock.
     private let settingsQueue = DispatchQueue(label: "cn.openp2p.ios.settings", qos: .utility)
@@ -34,51 +39,112 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var currentIPv6Prefix: String?
     private var currentIPv4: String?
     private var networkSettingsApplied = false
+    /// Last error the Go core reported, so a change is logged once instead of
+    /// every two seconds.
+    private var lastCoreError = ""
 
     // MARK: - Tunnel lifecycle
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
-        let raw: [String: Any]
-        if let providerConfig = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration {
-            raw = providerConfig
-        } else if let options {
-            raw = (options as? [String: Any]) ?? [:]
-        } else {
-            raw = [:]
-        }
-
-        guard let config = PacketTunnelProvider.decodeConfig(raw) else {
+        let raw = startConfiguration(options)
+        let containerOK = AppGroup.hasContainer
+        TunnelDiagnostics.log("ext", "startTunnel enter appGroup=\(containerOK ? "ok" : "NIL") "
+                              + "group=\(AppGroup.identifier) rawKeys=\(raw.keys.sorted().joined(separator: ","))",
+                              profileID: nil)
+        guard containerOK else {
+            let text = "App Group \(AppGroup.identifier) 不可用：扩展拿不到共享容器，核心无法创建数据目录"
+            TunnelDiagnostics.log("ext", "FATAL \(text)", profileID: nil)
+            TunnelDiagnostics.recordFailure(text, profileID: nil)
             completionHandler(NEPacketTunnelProviderConfigError.missingConfiguration)
             return
         }
+
+        guard let config = PacketTunnelProvider.decodeConfig(raw) else {
+            let text = "隧道配置解码失败（providerConfiguration 缺 config 字段或字段不完整）"
+            TunnelDiagnostics.log("ext", "FATAL \(text)", profileID: nil)
+            TunnelDiagnostics.recordFailure(text, profileID: nil)
+            completionHandler(NEPacketTunnelProviderConfigError.missingConfiguration)
+            return
+        }
+
         tunnelConfig = config
         running = true
-        Log.tunnel.info("startTunnel profile=\(config.profileID.uuidString, privacy: .public) node=\(config.nodeName, privacy: .public)")
+        // A previous run's verdict must never survive into this attempt.
+        TunnelDiagnostics.clearFailure(profileID: config.profileID)
+        TunnelDiagnostics.log("ext", "profile=\(config.profileID.uuidString) node=\(config.nodeName) "
+                              + "server=\(config.serverHost):\(config.serverPort) baseDir=\(config.baseDir) "
+                              + "version=\(Self.bundleVersion)",
+                              profileID: config.profileID)
+
+        bootQueue.async { [weak self] in
+            guard let self else { completionHandler(nil); return }
+            self.boot(config: config, completionHandler: completionHandler)
+        }
+    }
+
+    private func startConfiguration(_ options: [String: NSObject]?) -> [String: Any] {
+        if let providerConfig = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration {
+            return providerConfig
+        }
+        if let options {
+            return (options as? [String: Any]) ?? [:]
+        }
+        return [:]
+    }
+
+    /// Runs off the main thread. The completion handler fires exactly once, as
+    /// soon as the interface state is decided.
+    private func boot(config: TunnelConfig, completionHandler: @escaping (Error?) -> Void) {
+        let profileID = config.profileID
 
         do {
             try bridge.start(config: config)
         } catch {
             running = false
+            let text = "Go 核心启动失败: \(TunnelDiagnostics.describe(error))"
+            TunnelDiagnostics.log("ext", "FATAL \(text)", profileID: profileID)
+            TunnelDiagnostics.recordFailure(text, profileID: profileID)
             Log.tunnel.error("go core start failed: \(error.localizedDescription, privacy: .public)")
             completionHandler(error)
             return
         }
+        TunnelDiagnostics.log("ext", "go core booted (login continues in the background)", profileID: profileID)
 
         if config.serverHost != Profile.defaultServerHost || config.serverPort != Profile.defaultServerPort {
-            try? bridge.setServer(host: config.serverHost, port: config.serverPort)
+            do {
+                try bridge.setServer(host: config.serverHost, port: config.serverPort)
+            } catch {
+                TunnelDiagnostics.log("ext", "setServer failed: \(TunnelDiagnostics.describe(error))",
+                                      profileID: profileID)
+            }
         }
 
-        applyQueuedCommands(profileID: config.profileID)
+        applyQueuedCommands(profileID: profileID)
 
         // Bring the interface up. If the account has an SDWAN membership the
         // first push usually lands within a second; otherwise fall back to a
-        // route-less interface so loopback port forwards still work.
-        let firstPush = bridge.waitSDWANConfig(timeoutMs: 6000)
+        // route-less interface so loopback port forwards still work. The wait is
+        // deliberately short - the membership loop re-applies later, and a long
+        // block here is what makes the system cancel a slow start.
+        let firstPush = bridge.waitSDWANConfig(timeoutMs: 2500)
+        TunnelDiagnostics.log("ext", firstPush.isEmpty
+                              ? "no sdwan push within 2.5s, using the fallback interface"
+                              : "first sdwan push: \(firstPush.count) bytes",
+                              profileID: profileID)
+
         applySettings(push: firstPush) { [weak self] error in
-            guard let self else { return }
+            guard let self else { completionHandler(nil); return }
             if let error {
+                let text = "隧道接口配置失败: \(TunnelDiagnostics.describe(error))"
+                TunnelDiagnostics.log("ext", "FATAL \(text)", profileID: profileID)
+                TunnelDiagnostics.recordFailure(text, profileID: profileID)
                 Log.tunnel.error("initial tunnel settings failed: \(error.localizedDescription, privacy: .public)")
+                self.running = false
+                completionHandler(error)
+                return
             }
+            TunnelDiagnostics.log("ext", "interface up (routes=\(self.currentRoutes.count) mtu=\(self.currentMTU))",
+                                  profileID: profileID)
             self.applyIPv6TranslationIfNeeded()
             self.startPumps()
             self.startLoops()
@@ -88,10 +154,52 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         Log.tunnel.info("stopTunnel reason=\(reason.rawValue, privacy: .public)")
+        let profileID = tunnelConfig?.profileID
+        TunnelDiagnostics.log("ext", "stopTunnel reason=\(reason.rawValue) (\(Self.reasonLabel(reason)))",
+                              profileID: profileID)
+        // A system-initiated teardown is the one failure the app can never see
+        // any other way: no callback carries it, the status just goes grey.
+        if reason != .userInitiated, reason != .userLogoff, reason != .userSwitch {
+            TunnelDiagnostics.recordFailure("隧道被系统停止: \(Self.reasonLabel(reason)) (reason=\(reason.rawValue))",
+                                            profileID: profileID)
+        }
         running = false
         bridge.stop()
         publishStatus()
         completionHandler()
+    }
+
+    private static var bundleVersion: String {
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        return "\(short)(\(build))"
+    }
+
+    /// `NEProviderStopReason` has no printable form, and the number alone means
+    /// nothing when it comes back in a bug report. Switching on `rawValue` keeps
+    /// this compiling across SDKs instead of depending on a case that a given
+    /// Xcode version may not have declared yet.
+    private static func reasonLabel(_ reason: NEProviderStopReason) -> String {
+        switch reason.rawValue {
+        case 0: return "none"
+        case 1: return "用户主动断开"
+        case 2: return "providerFailed（扩展自己报告失败）"
+        case 3: return "无网络"
+        case 4: return "网络不可恢复地切换"
+        case 5: return "配置被禁用"
+        case 6: return "认证被取消"
+        case 7: return "配置无效"
+        case 8: return "空闲超时"
+        case 9: return "配置被停用"
+        case 10: return "配置被移除"
+        case 11: return "被同一标识的新实例取代"
+        case 12: return "用户注销"
+        case 13: return "用户切换"
+        case 14: return "底层连接建立失败"
+        case 15: return "系统休眠"
+        case 16: return "App 更新"
+        default: return "未知"
+        }
     }
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
@@ -138,17 +246,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         settingsQueue.async { [weak self] in
             guard let self, self.running else { completion(nil); return }
             let nodeName = self.tunnelConfig?.nodeName ?? ""
+            let profileID = self.tunnelConfig?.profileID
 
             if push.isEmpty {
                 guard !self.networkSettingsApplied else { completion(nil); return }
-                let fallback = TunnelNetworking.fallbackSettings(mtu: self.currentMTU)
-                self.setTunnelNetworkSettings(fallback) { error in
-                    if error == nil {
-                        self.networkSettingsApplied = true
-                        self.lastAppliedSignature = "fallback"
-                    }
-                    completion(error)
-                }
+                self.setSettingsWithFallback(TunnelNetworking.fallbackSettings(mtu: self.currentMTU),
+                                             tag: "fallback",
+                                             profileID: profileID,
+                                             completion: completion)
                 return
             }
 
@@ -157,7 +262,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let signature = "\(result.virtualIPv4)|\(result.includedRoutes.joined(separator: ","))|\(result.config.mtu ?? 1420)"
                 guard signature != self.lastAppliedSignature else { completion(nil); return }
 
-                self.setTunnelNetworkSettings(result.settings) { error in
+                self.setSettingsWithFallback(result.settings, tag: "sdwan", profileID: profileID) { error in
                     if error == nil {
                         self.lastAppliedSignature = signature
                         self.currentRoutes = result.includedRoutes
@@ -165,23 +270,61 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         self.currentIPv6 = result.virtualIPv6
                         self.currentIPv6Prefix = result.virtualIPv6Prefix
                         self.currentIPv4 = result.virtualIPv4
-                        self.networkSettingsApplied = true
                         Log.tunnel.info("tunnel up virtualIP=\(result.virtualIPv4, privacy: .public) routes=\(result.includedRoutes.joined(separator: ","), privacy: .public)")
                     }
                     completion(error)
                 }
             } catch {
+                let text = "SDWAN 下发解析失败: \(TunnelDiagnostics.describe(error))"
+                TunnelDiagnostics.log("ext", text, profileID: profileID)
                 Log.tunnel.error("build settings failed: \(error.localizedDescription, privacy: .public)")
                 // A stale or malformed push must not leave the extension without
                 // an interface: fall back once, then keep going.
                 if !self.networkSettingsApplied {
-                    self.setTunnelNetworkSettings(TunnelNetworking.fallbackSettings(mtu: self.currentMTU)) { fallbackError in
-                        self.networkSettingsApplied = fallbackError == nil
+                    self.setSettingsWithFallback(TunnelNetworking.fallbackSettings(mtu: self.currentMTU),
+                                                 tag: "fallback-after-bad-push",
+                                                 profileID: profileID) { fallbackError in
                         completion(fallbackError ?? error)
                     }
                 } else {
                     completion(error)
                 }
+            }
+        }
+    }
+
+    /// Applies one settings object, and on rejection retries with the minimal
+    /// interface. A single unusable route or DNS entry must not cost the whole
+    /// tunnel: the untried combinations are exactly what produced a silent
+    /// `.disconnected` before, with the reason buried in the system console.
+    private func setSettingsWithFallback(_ settings: NEPacketTunnelNetworkSettings,
+                                         tag: String,
+                                         profileID: UUID?,
+                                         completion: @escaping (Error?) -> Void) {
+        setTunnelNetworkSettings(settings) { [weak self] error in
+            guard let self else { completion(nil); return }
+            guard let error else {
+                self.networkSettingsApplied = true
+                TunnelDiagnostics.log("ext", "settings accepted (\(tag))", profileID: profileID)
+                completion(nil)
+                return
+            }
+
+            TunnelDiagnostics.log("ext", "settings rejected (\(tag)): \(TunnelDiagnostics.describe(error))"
+                                  + "; retrying with the minimal interface",
+                                  profileID: profileID)
+            self.setTunnelNetworkSettings(TunnelNetworking.minimalSettings(mtu: self.currentMTU)) { retryError in
+                if let retryError {
+                    TunnelDiagnostics.log("ext", "minimal interface rejected too: "
+                                          + TunnelDiagnostics.describe(retryError),
+                                          profileID: profileID)
+                    completion(error)
+                    return
+                }
+                self.networkSettingsApplied = true
+                self.lastAppliedSignature = "minimal"
+                TunnelDiagnostics.log("ext", "settings accepted (minimal)", profileID: profileID)
+                completion(nil)
             }
         }
     }
@@ -259,6 +402,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func publishStatus() {
         guard let tunnelConfig else { return }
+        let state = bridge.state()
+        if !state.running || !state.error.isEmpty {
+            let current = "running=\(state.running) online=\(state.online) error=\(state.error)"
+            if current != lastCoreError {
+                lastCoreError = current
+                TunnelDiagnostics.log("core", current, profileID: tunnelConfig.profileID)
+                if !state.running && !state.error.isEmpty {
+                    TunnelDiagnostics.recordFailure("核心未在线: \(state.error)", profileID: tunnelConfig.profileID)
+                }
+            }
+        } else if !lastCoreError.isEmpty {
+            lastCoreError = ""
+            TunnelDiagnostics.log("core", "online", profileID: tunnelConfig.profileID)
+        }
         var snapshot = bridge.status()
         // The core reports the node name it logged in with; before the first
         // status reply the app still needs something to render.

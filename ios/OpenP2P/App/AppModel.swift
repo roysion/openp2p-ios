@@ -161,7 +161,7 @@ final class AppModel: ObservableObject {
         ready = true
 
         if BuildVariant.hasTunnelExtension {
-            await tunnel.refresh()
+            await tunnel.refresh(profileID: store.active?.id)
         }
         await refreshApps()
         // Deliberately after `ready`: a slow or blocked network must never hold
@@ -196,6 +196,9 @@ final class AppModel: ObservableObject {
            let snap = AppGroup.read(StatusSnapshot.self, from: AppGroup.statusURL(profile.id)) {
             if snap != snapshot { apply(snapshot: snap) }
         }
+        // The extension's own verdict is a file, not a callback: poll it on the
+        // same two-second tick the status snapshot uses.
+        tunnel.refreshFailure(profileID: activeProfile?.id)
         if BuildVariant.hasTunnelExtension, tunnel.isConnected {
             await refreshApps()
         }
@@ -442,6 +445,10 @@ final class AppModel: ObservableObject {
             apps = offlineApps()
         case .vpn:
             await tunnel.disconnect()
+            // A deliberate disconnect is not a failure, and leaving the last
+            // reason on screen would make the next start look broken already.
+            TunnelDiagnostics.clearFailure(profileID: activeProfile?.id)
+            tunnel.refreshFailure(profileID: activeProfile?.id)
         }
         resetRates()
     }
@@ -490,7 +497,18 @@ final class AppModel: ObservableObject {
             return error.isEmpty ? L10n.s("未连接", "Disconnected")
                                  : L10n.s("登录失败", "Login failed")
         }
+        // A plain "未连接" is what made a failed start look like a tap the phone
+        // ignored. When the extension left a reason behind, say so.
+        if tunnel.status == .disconnected, tunnelFailure != nil {
+            return L10n.s("连接失败", "Failed")
+        }
         return tunnel.statusLabel
+    }
+
+    /// Why the last VPN attempt did not stay up, or nil when nothing failed.
+    var tunnelFailure: String? {
+        guard runMode == .vpn else { return nil }
+        return tunnel.lastFailure ?? tunnel.lastError
     }
 
     // MARK: - Port forwards
@@ -721,29 +739,36 @@ final class AppModel: ObservableObject {
     // MARK: - Logs
 
     func loadLog() async {
+        let profileID = activeProfile?.id
+        // The extension trace comes first: when the core never boots there is no
+        // core log at all, and the reason only exists here.
+        let trace = TunnelDiagnostics.tail(profileID: profileID, maxBytes: 48 * 1024)
+        let header = L10n.s("── 隧道诊断（App + 扩展）──", "── tunnel diagnostics (app + extension) ──")
+        let prefix = trace.isEmpty ? "" : header + "\n" + trace + "\n"
+
         if runMode == .forward, forwardCore.isRunning {
-            logText = forwardCore.logTail()
+            logText = prefix + forwardCore.logTail()
             return
         }
         if tunnel.isConnected,
            let data = await tunnel.send(action: "log", payload: ["maxBytes": "98304"]),
            let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let text = reply["log"] as? String {
-            logText = text
+            logText = prefix + text
             return
         }
-        guard let profile = activeProfile else { logText = ""; return }
+        guard let profile = activeProfile else { logText = prefix; return }
         let url = AppGroup.profileDirectory(profile.id)
             .appendingPathComponent("log", isDirectory: true)
             .appendingPathComponent("openp2p.log")
-        guard let handle = try? FileHandle(forReadingFrom: url) else { logText = ""; return }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { logText = prefix; return }
         defer { try? handle.close() }
         let size = (try? handle.seekToEnd()) ?? 0
         let limit: UInt64 = 96 * 1024
         let offset = size > limit ? size - limit : 0
         try? handle.seek(toOffset: offset)
         let data = (try? handle.readToEnd()) ?? Data()
-        logText = String(decoding: data, as: UTF8.self)
+        logText = prefix + String(decoding: data, as: UTF8.self)
     }
 
     /// Writes the current log to a .txt file and returns its URL for sharing.

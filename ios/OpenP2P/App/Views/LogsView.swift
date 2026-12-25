@@ -121,7 +121,10 @@ struct LogsView: View {
 
     private func color(for line: String) -> Color {
         let lower = line.lowercased()
-        if lower.contains("[error]") || lower.contains(" error") { return Theme.danger.opacity(0.9) }
+        if lower.contains("fatal") || lower.contains("[core]")
+            || lower.contains("[error]") || lower.contains(" error") { return Theme.danger.opacity(0.9) }
+        if lower.contains("[app]") { return Theme.accentSoft.opacity(0.9) }
+        if lower.contains("[ext]") { return .white.opacity(0.85) }
         if lower.contains("[warn]") || lower.contains(" warn") { return Theme.relay.opacity(0.9) }
         if lower.contains("[debug]") { return .white.opacity(0.4) }
         return .white.opacity(0.72)
