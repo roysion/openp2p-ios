@@ -79,7 +79,7 @@ func Run() {
 // for Android app
 // gomobile not support uint64 exported to java
 
-func RunAsModule(baseDir string, token string, bw int, logLevel int) *P2PNetwork {
+func RunAsModule(baseDir string, token string, nodeName string, bw int, logLevel int) *P2PNetwork {
 	rand.Seed(time.Now().UnixNano())
 	os.Chdir(baseDir) // for system service
 	gLog = NewLogger(baseDir, ProductName, LvINFO, 1024*1024, LogFile|LogConsole)
@@ -100,6 +100,16 @@ func RunAsModule(baseDir string, token string, bw int, logLevel int) *P2PNetwork
 		gLog.e("ios: no token, refusing to start")
 		return nil
 	}
+	// The node name decides which SDWAN entry this device is matched against
+	// on the Swift side: `TunnelNetworking.build` looks the profile's node up in
+	// the membership list, so the core must register under exactly that name or
+	// the tunnel never gets a route. Without this it fell back to os.Hostname(),
+	// which is "localhost" in an app extension - taken on the server, so the
+	// client looked for a different name than the one in the SDWAN push.
+	if nodeName != "" && len(nodeName) >= MinNodeNameLen {
+		gConf.setNode(nodeName)
+	}
+	gLog.i("ios: node %q id=%d", gConf.Network.Node, gConf.nodeID())
 	// gLog.setLevel(LogLevel(logLevel))
 	gConf.setShareBandwidth(bw)
 	gLog.i("openp2p start. version: %s", OpenP2PVersion)

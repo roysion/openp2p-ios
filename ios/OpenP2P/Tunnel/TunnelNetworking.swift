@@ -33,6 +33,19 @@ struct SDWANConfig: Decodable {
 /// per-prefix routes and what the Android VpnService.Builder does.
 enum TunnelNetworking {
 
+    /// The names and gateway the server actually sent, for the diagnostics
+    /// trace. A `selfNotFound` failure is a name mismatch, and the two sides of
+    /// it are otherwise invisible from the phone.
+    static func summary(of json: String) -> String {
+        guard let data = json.data(using: .utf8),
+              let cfg = try? JSONDecoder().decode(SDWANConfig.self, from: data) else {
+            return "gateway=? members=(空)"
+        }
+        let gateway = (cfg.gateway ?? "").isEmpty ? "?" : cfg.gateway!
+        let names = (cfg.nodes ?? []).map { $0.name }.joined(separator: ", ")
+        return "gateway=\(gateway) members=\(names.isEmpty ? "(空)" : names)"
+    }
+
     struct Result {
         var settings: NEPacketTunnelNetworkSettings
         var config: SDWANConfig

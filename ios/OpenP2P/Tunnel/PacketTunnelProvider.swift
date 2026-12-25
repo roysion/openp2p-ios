@@ -33,6 +33,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let statusQueue = DispatchQueue(label: "cn.openp2p.ios.status", qos: .utility)
 
     private var lastAppliedSignature = ""
+    /// The name the core actually registered under, filled in from the first
+    /// status reply. The server can append a suffix when the profile's name is
+    /// taken, and `TunnelNetworking.build` matches the SDWAN membership by name
+    /// - so the name used to build the interface has to be the registered one,
+    /// not the one typed into the profile.
+    private var registeredNodeName = ""
+    /// The most recent SDWAN push, kept so a name that arrives late can be
+    /// re-applied instead of waiting for the server to resend.
+    private var lastPush: String?
     private var currentRoutes: [String] = []
     private var currentMTU = 1420
     private var currentIPv6: String?
@@ -257,7 +266,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func applySettings(push: String, completion: @escaping (Error?) -> Void) {
         settingsQueue.async { [weak self] in
             guard let self, self.running else { completion(nil); return }
-            let nodeName = self.tunnelConfig?.nodeName ?? ""
+            // Prefer the name the core actually registered under: the server may
+            // append a suffix when the profile's name is already taken, and the
+            // SDWAN membership is matched by name.
+            let nodeName = self.registeredNodeName.isEmpty
+                ? (self.tunnelConfig?.nodeName ?? "")
+                : self.registeredNodeName
             let profileID = self.tunnelConfig?.profileID
 
             if push.isEmpty {
@@ -291,7 +305,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     completion(error)
                 }
             } catch {
-                let text = "SDWAN 下发解析失败: \(TunnelDiagnostics.describe(error))"
+                // A name mismatch is the failure that looks exactly like "the
+                // tunnel connects but carries nothing": the interface comes up
+                // as the route-less fallback, so no traffic ever enters it.
+                // Record both the name used and the names the server actually
+                // sent, so the next report is self-explanatory.
+                let detail = TunnelDiagnostics.describe(error)
+                let text = "SDWAN 配置失败: \(detail) | 匹配节点=\(nodeName) | \(TunnelNetworking.summary(of: push))"
                 TunnelDiagnostics.log("ext", text, profileID: profileID)
                 Log.tunnel.error("build settings failed: \(error.localizedDescription, privacy: .public)")
                 // A stale or malformed push must not leave the extension without
@@ -370,13 +390,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func writeToTunnel() {
         goToFlowQueue.async { [weak self] in
             guard let self else { return }
+            var written = 0
+            var starved = 0
             while self.running {
                 autoreleasepool {
-                    guard let packet = self.bridge.readPacket(timeoutMs: 400), !packet.isEmpty else { return }
+                    // A timeout is not an error and must not end the loop: the
+                    // core only emits packets when a peer sends one, and ending
+                    // the pump on the first idle stretch silently kills every
+                    // later reply - the tunnel stays "connected" while nothing
+                    // ever comes back through it.
+                    guard let packet = self.bridge.readPacket(timeoutMs: 400), !packet.isEmpty else {
+                        starved += 1
+                        return
+                    }
+                    written += 1
                     let proto: Int32 = packet.first.map { $0 >> 4 == 4 ? AF_INET : AF_INET6 } ?? AF_INET
                     self.packetFlow.writePackets([packet], withProtocols: [NSNumber(value: proto)])
                 }
             }
+            TunnelDiagnostics.log("ext", "write pump ended after \(written) packets "
+                                  + "(\(starved) idle timeouts)", profileID: self.tunnelConfig?.profileID)
         }
     }
 
@@ -390,6 +423,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let push = self.bridge.waitSDWANConfig(timeoutMs: 3000)
                 if !push.isEmpty {
                     TunnelDiagnostics.log("ext", "membership push: \(push.count) bytes", profileID: profileID)
+                    self.lastPush = push
                     self.applySettings(push: push) { _ in }
                 }
             }
@@ -450,6 +484,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             TunnelDiagnostics.log("core", "online", profileID: tunnelConfig.profileID)
         }
         var snapshot = bridge.status()
+        if !snapshot.node.isEmpty, snapshot.node != registeredNodeName {
+            registeredNodeName = snapshot.node
+            TunnelDiagnostics.log("ext", "registered as \(snapshot.node, privacy: .public)", profileID: tunnelConfig.profileID)
+            // The name this run builds its routes from just changed, so the
+            // membership we already have may now match. Re-apply it rather than
+            // waiting for the server to push again.
+            if let push = lastPush, !push.isEmpty {
+                TunnelDiagnostics.log("ext", "re-applying the last push for \(snapshot.node, privacy: .public)",
+                                      profileID: tunnelConfig.profileID)
+                applySettings(push: push) { _ in }
+            }
+        }
         // The core reports the node name it logged in with; before the first
         // status reply the app still needs something to render.
         if snapshot.node.isEmpty { snapshot.node = tunnelConfig.nodeName }

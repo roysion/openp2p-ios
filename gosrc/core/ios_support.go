@@ -46,7 +46,7 @@ func IOSMTU() int {
 // IOSRun boots the client with a token, reporting state through iosRunning.
 // It mirrors Android's VpnService flow: start, then keep the process hosted
 // while the websocket stays alive.
-func IOSRun(baseDir, token string, shareBandwidth, logLevel int) error {
+func IOSRun(baseDir, token, nodeName string, shareBandwidth, logLevel int) error {
 	iosRunMtx.Lock()
 	if iosRunning || iosStarting {
 		// Repeated taps used to spawn several cores that then fought over
@@ -77,6 +77,12 @@ func IOSRun(baseDir, token string, shareBandwidth, logLevel int) error {
 	ResetIOSTun()
 	ResetBandwidth()
 
+	// A Network Extension runs under a memory cap far below the host app's, and
+	// going over it is a silent jetsam kill. The default GC trigger (grow the heap
+	// by 100% before collecting) lets the core sit tens of MB above a sensible
+	// working set; collecting at 30% keeps it pinned near actual live data.
+	debug.SetGCPercent(30)
+
 	go func() {
 		// A panic anywhere in the core aborts the whole extension process, and
 		// iOS reports that as "the tunnel went away" with nothing attached. Catch
@@ -94,7 +100,7 @@ func IOSRun(baseDir, token string, shareBandwidth, logLevel int) error {
 				}
 			}
 		}()
-		n := RunAsModule(baseDir, token, shareBandwidth, logLevel)
+		n := RunAsModule(baseDir, token, nodeName, shareBandwidth, logLevel)
 		iosRunMtx.Lock()
 		iosStarting = false
 		if n == nil {

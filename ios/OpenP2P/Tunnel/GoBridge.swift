@@ -33,6 +33,7 @@ final class GoBridge {
         let args: [String: Any] = [
             "baseDir": config.baseDir,
             "token": config.token,
+            "nodeName": config.nodeName,
             "shareBandwidth": config.shareBandwidth,
             "logLevel": config.logLevel,
         ]

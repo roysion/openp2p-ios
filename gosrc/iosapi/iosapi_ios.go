@@ -62,7 +62,8 @@ func Call(request string) (out string) {
 		token := argString(env, "token")
 		bw := argInt(env, "shareBandwidth", 10)
 		logLevel := argInt(env, "logLevel", 1)
-		if err := core.IOSRun(baseDir, token, bw, logLevel); err != nil {
+		nodeName := argString(env, "nodeName")
+		if err := core.IOSRun(baseDir, token, nodeName, bw, logLevel); err != nil {
 			return encode(reply{OK: false, Error: err.Error()})
 		}
 		return okNil()
