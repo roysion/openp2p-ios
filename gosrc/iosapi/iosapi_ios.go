@@ -128,6 +128,10 @@ func Call(request string) (out string) {
 	case "log":
 		return okString(core.IOSLogTail(argInt(env, "maxBytes", 96*1024)))
 
+	case "freeOSMemory":
+		core.IOSFreeOSMemory()
+		return okNil()
+
 	case "setTunless":
 		core.IOSSetTunless(argBool(env, "disabled", false))
 		return okNil()

@@ -166,6 +166,16 @@ func IOSState() string {
 	return string(b)
 }
 
+// IOSFreeOSMemory returns the Go heap's free pages to the OS.
+//
+// A Network Extension is killed by jetsam on footprint, not on live heap, and Go
+// keeps released spans mapped until it is explicitly asked. The Swift side calls
+// this under memory pressure so that what TaskMemory reports is the real working
+// set instead of the high-water mark of the last burst.
+func IOSFreeOSMemory() {
+	debug.FreeOSMemory()
+}
+
 // IOSStatusJSON returns a snapshot of this node plus the SDWAN membership.
 func IOSStatusJSON() string {
 	type nodeView struct {
@@ -193,6 +203,8 @@ func IOSStatusJSON() string {
 		Mode           string     `json:"mode"`
 		TunnelNum      int32      `json:"tunnelNum"`
 		Nodes          []nodeView `json:"nodes"`
+		SdwanApps      int        `json:"sdwanApps"`
+		SdwanAppsLive  int        `json:"sdwanAppsLive"`
 		BandwidthSnapshot
 	}
 
@@ -227,6 +239,24 @@ func IOSStatusJSON() string {
 	}
 	if GNetwork != nil && GNetwork.sdwan != nil && GNetwork.sdwan.virtualIP != nil {
 		st.VirtualIP = GNetwork.sdwan.virtualIP.String()
+	}
+	// How many SDWAN members actually have a membership app, and how many of
+	// those apps have a live tunnel. "Membership synced, routes installed, and
+	// still no data" is otherwise indistinguishable from a healthy tunnel: the
+	// app object can exist with zero usable tunnels, and WriteNodeDataMP then
+	// fails on every packet with an error that never reaches the trace.
+	if GNetwork != nil {
+		GNetwork.apps.Range(func(_, i interface{}) bool {
+			app, ok := i.(*p2pApp)
+			if !ok || app.config.SrcPort != 0 {
+				return true
+			}
+			st.SdwanApps++
+			if t, _ := app.AvailableTunnel(); t != nil {
+				st.SdwanAppsLive++
+			}
+			return true
+		})
 	}
 	b, _ := json.Marshal(st)
 	return string(b)

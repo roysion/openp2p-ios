@@ -135,6 +135,14 @@ final class GoBridge {
         (call("log", ["maxBytes": maxBytes]) as? String) ?? ""
     }
 
+    /// Asks the Go runtime to return freed spans to the OS. Cheap enough to call
+    /// on a status tick, and the only lever available against a jetsam kill: the
+    /// extension is killed on footprint, and Go holds released memory mapped.
+    @discardableResult
+    func freeOSMemory() -> Bool {
+        callVoid("freeOSMemory")
+    }
+
     // MARK: - Tunnel data path
 
     /// Blocks up to `timeoutMs` for the SDWAN membership push.

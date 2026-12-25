@@ -25,6 +25,13 @@ const (
 	ReadTunBuffNum  = 16
 )
 
+// The two packet channels are the only unbounded-ish queue in the data path: if
+// the core stalls, one whole IP packet is retained per slot. At 1024 slots each
+// direction that is a 3MB high-water mark for a queue that normally holds a
+// handful of packets, on a process the system kills for footprint. 256 is still
+// far more than the flow keeps in flight and gives the pumps back to the GC.
+const tunChanDepth = 256
+
 var (
 	// IOSReadTun carries packets coming from the tunnel interface into the core.
 	IOSReadTun chan []byte
@@ -35,16 +42,16 @@ var (
 )
 
 func init() {
-	IOSReadTun = make(chan []byte, 1024)
-	IOSWriteTun = make(chan []byte, 1024)
+	IOSReadTun = make(chan []byte, tunChanDepth)
+	IOSWriteTun = make(chan []byte, tunChanDepth)
 	IOSStopTun = make(chan struct{})
 }
 
 // ResetIOSTun recreates the channel set. Called once per provider start so a
 // restarted tunnel never inherits stale packets from a previous session.
 func ResetIOSTun() {
-	IOSReadTun = make(chan []byte, 1024)
-	IOSWriteTun = make(chan []byte, 1024)
+	IOSReadTun = make(chan []byte, tunChanDepth)
+	IOSWriteTun = make(chan []byte, tunChanDepth)
 	IOSStopTun = make(chan struct{})
 }
 

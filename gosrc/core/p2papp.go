@@ -76,7 +76,6 @@ type p2pApp struct {
 	preDirectSuccessIP string
 }
 
-
 func (app *p2pApp) Tunnel(idx int) *P2PTunnel {
 	if idx > app.tunnelNum-1 {
 		return nil
@@ -213,6 +212,16 @@ func (app *p2pApp) daemonDirectTunnel(idx int) error {
 		}
 	}
 	interval := calcRetryTimeRelay(float64(app.retryNum[idx]))
+	if err == ErrBuildTunnelBusy && interval < 5 {
+		// Undoing the increment above leaves retryNum pinned, so
+		// calcRetryTimeRelay keeps handing back its shortest interval and the app
+		// re-enters requestPeerInfo + buildDirectTunnel almost immediately. That
+		// is a busy loop against a local condition, and on a network extension it
+		// costs RSS: the log for 1.0.7 shows the extension climbing from 28MB to
+		// 66MB within ten seconds of the membership landing, then being killed.
+		// A busy build cannot succeed in less than a few seconds anyway.
+		interval = 5
+	}
 	if app.preDirectSuccessIP == app.config.peerIP {
 		interval = math.Min(interval, 1800) // if peerIP has been direct link succeed, retry 30min max
 	}
@@ -787,7 +796,7 @@ func (app *p2pApp) WriteNodeDataMP(IPPacket []byte) (err error) {
 }
 
 func (app *p2pApp) handleNodeDataMP(seq uint64, data []byte, t *P2PTunnel) {
-		GNetwork.nodeData <- data
+	GNetwork.nodeData <- data
 
 }
 
@@ -808,19 +817,34 @@ func (app *p2pApp) AvailableTunnel() (*P2PTunnel, int) {
 func (app *p2pApp) fastestTunnel() (t *P2PTunnel, idx int) {
 	// gLog.d("appid:%d fastestTunnel %d %d",app.id, app.DirectRTT(), app.MinRelayRTT())
 	if gConf.Network.specTunnel > 0 {
-		if app.Tunnel(gConf.Network.specTunnel) != nil {
-			return app.Tunnel(gConf.Network.specTunnel), gConf.Network.specTunnel
+		if candidate := app.Tunnel(gConf.Network.specTunnel); candidate != nil && candidate.isActive() {
+			return candidate, gConf.Network.specTunnel
 		}
 	}
 
+	// Prefer a tunnel that is actually passing heartbeats.
+	//
+	// This used to take the first non-nil slot, so a tunnel that had already been
+	// torn down but whose slot had not been cleared yet won the race and every
+	// packet was handed to a closed connection. That failure is invisible in the
+	// trace - no error, no counter - and reads from the phone as a ping that
+	// leaves and is never answered. If nothing is active the first non-nil slot
+	// is still the fallback, so behaviour without a live tunnel is unchanged.
+	var fallback *P2PTunnel
+	var fallbackIdx int
 	for i := 0; i < app.tunnelNum; i++ {
-		if app.Tunnel(i) != nil {
-			t = app.Tunnel(i)
-			idx = i
-			break
+		candidate := app.Tunnel(i)
+		if candidate == nil {
+			continue
+		}
+		if candidate.isActive() {
+			return candidate, i
+		}
+		if fallback == nil {
+			fallback, fallbackIdx = candidate, i
 		}
 	}
-	return
+	return fallback, fallbackIdx
 }
 
 func (app *p2pApp) ResetWindow() {
@@ -877,4 +901,3 @@ func (app *p2pApp) ReadMessage(mainType uint16, subType uint16, timeout time.Dur
 		}
 	}
 }
-

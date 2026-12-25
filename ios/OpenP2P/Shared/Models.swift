@@ -335,6 +335,13 @@ struct StatusSnapshot: Codable, Hashable {
     var fwdTxBytes: Int64 = 0
     var uptimeMs: Int64 = 0
 
+    /// SDWAN membership apps the core holds, and how many of them have at least
+    /// one live tunnel. `sdwanApps > 0 && sdwanAppsLive == 0` is the exact state
+    /// where routes are installed and every packet dies in `WriteNodeDataMP`
+    /// with an error nothing else in the trace records.
+    var sdwanApps: Int = 0
+    var sdwanAppsLive: Int = 0
+
     /// Assigned by the extension: the ULA address of this node inside the
     /// tunnel (openp2p's SDWAN is IPv4-only, so this is the client-side IPv6
     /// addressing layer).
@@ -373,6 +380,7 @@ struct StatusSnapshot: Codable, Hashable {
         case shareBandwidth, online, netName, gateway, virtualIP, mtu, mode
         case tunnelNum, nodes
         case tunRxBytes, tunTxBytes, fwdRxBytes, fwdTxBytes, uptimeMs
+        case sdwanApps, sdwanAppsLive
         case virtualIPv6
     }
 
@@ -402,6 +410,8 @@ struct StatusSnapshot: Codable, Hashable {
         fwdRxBytes = (try? c.decode(Int64.self, forKey: .fwdRxBytes)) ?? 0
         fwdTxBytes = (try? c.decode(Int64.self, forKey: .fwdTxBytes)) ?? 0
         uptimeMs = (try? c.decode(Int64.self, forKey: .uptimeMs)) ?? 0
+        sdwanApps = (try? c.decode(Int.self, forKey: .sdwanApps)) ?? 0
+        sdwanAppsLive = (try? c.decode(Int.self, forKey: .sdwanAppsLive)) ?? 0
         virtualIPv6 = try? c.decodeIfPresent(String.self, forKey: .virtualIPv6)
     }
 

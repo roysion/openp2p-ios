@@ -52,6 +52,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// every two seconds.
     private var lastCoreError = ""
 
+    // Packet counters for the two pumps.
+    //
+    // The core counts the bytes that cross the tun boundary, but nothing counted
+    // whether the pumps themselves ran. That made two completely different
+    // failures produce the same trace: "the system never handed us a packet"
+    // and "the core had nothing to send" both looked like an idle tunnel. The
+    // heartbeat now prints both sides, so the next report says which one it is.
+    private var flowRxPackets = 0
+    private var flowRxBytes = 0
+    private var pumpTxPackets = 0
+    private var pumpTxBytes = 0
+
+    /// Above this footprint the extension is working on borrowed time: jetsam
+    /// kills it with no callback and no crash report, which is what a "VPN turned
+    /// itself off" looks like from the outside.
+    private static let memoryPressureBytes: UInt64 = 40 * 1_048_576
+
     // MARK: - Tunnel lifecycle
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
@@ -379,6 +396,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard let self, self.running else { return }
             autoreleasepool {
                 for packet in packets where !packet.isEmpty {
+                    self.flowRxPackets += 1
+                    self.flowRxBytes += packet.count
                     _ = self.bridge.writePacket(packet)
                 }
             }
@@ -403,6 +422,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         return
                     }
                     written += 1
+                    self.pumpTxPackets += 1
+                    self.pumpTxBytes += packet.count
                     let proto: Int32 = packet.first.map { $0 >> 4 == 4 ? AF_INET : AF_INET6 } ?? AF_INET
                     self.packetFlow.writePackets([packet], withProtocols: [NSNumber(value: proto)])
                 }
@@ -438,8 +459,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.publishStatus()
                 if beat < 15 {
                     beat += 1
+                    // Returning freed spans to the OS is the only lever against a
+                    // jetsam kill from Go: the runtime keeps released memory
+                    // mapped, and the limit is on footprint, not on live heap.
+                    var pressure = ""
+                    if let usage = TaskMemory.current(), usage.residentBytes > Self.memoryPressureBytes {
+                        let before = usage.residentBytes
+                        _ = self.bridge.freeOSMemory()
+                        let after = TaskMemory.current()?.residentBytes ?? 0
+                        pressure = " pressure=\(before / 1_048_576)->\(after / 1_048_576)MB"
+                    }
+                    let snapshot = self.bridge.status()
                     TunnelDiagnostics.log("ext", "hb \(beat) mem=\(TaskMemory.summary()) "
-                                          + "settings=\(self.networkSettingsApplied ? "up" : "down")",
+                                          + "settings=\(self.networkSettingsApplied ? "up" : "down")"
+                                          + " flow=rx\(self.flowRxPackets)/tx\(self.pumpTxPackets)"
+                                          + " tun=\(snapshot.tunRxBytes)/\(snapshot.tunTxBytes)"
+                                          + " apps=\(snapshot.sdwanAppsLive)/\(snapshot.sdwanApps)"
+                                          + pressure,
                                           profileID: profileID)
                 }
                 Thread.sleep(forTimeInterval: 2)
