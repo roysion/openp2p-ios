@@ -87,7 +87,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return providerConfig
         }
         if let options {
-            return (options as? [String: Any]) ?? [:]
+            var flat: [String: Any] = [:]
+            for (key, value) in options { flat[key] = value }
+            return flat
         }
         return [:]
     }
@@ -159,7 +161,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                               profileID: profileID)
         // A system-initiated teardown is the one failure the app can never see
         // any other way: no callback carries it, the status just goes grey.
-        if reason != .userInitiated, reason != .userLogoff, reason != .userSwitch {
+        // 1 = userInitiated, 12 = userLogoff, 13 = userSwitch. Compared by raw
+        // value because the SDK's Swift surface does not expose every case name.
+        if ![1, 12, 13].contains(reason.rawValue) {
             TunnelDiagnostics.recordFailure("隧道被系统停止: \(Self.reasonLabel(reason)) (reason=\(reason.rawValue))",
                                             profileID: profileID)
         }

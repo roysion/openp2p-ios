@@ -182,11 +182,12 @@ final class TunnelController: NSObject, ObservableObject {
             ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == wanted
         }
         // Keep exactly one of our own configurations; a second one is what made
-        // the system raise two VPN rows and pick the dead one.
+        // the system raise two VPN rows and pick the dead one. Disabling beats
+        // deleting: the leftover is inert and the user can still see it in
+        // Settings, which is less surprising than a row that vanishes.
         for duplicate in ours.dropFirst() {
             duplicate.isEnabled = false
             try? await duplicate.saveToPreferences()
-            try? await duplicate.removeFromPreferences()
         }
         let manager = ours.first ?? NETunnelProviderManager()
 
@@ -258,23 +259,18 @@ final class TunnelController: NSObject, ObservableObject {
     static func describe(_ error: Error) -> String {
         let ns = error as NSError
         var text = "\(ns.localizedDescription) (\(ns.domain) \(ns.code))"
-        if ns.domain == NEVPNErrorDomain,
-           let code = NEVPNError.Code(rawValue: ns.code) {
-            switch code {
-            case .configurationInvalid:
-                text += " — VPN 配置无效"
-            case .configurationDisabled:
-                text += " — VPN 配置被禁用"
-            case .connectionFailed:
-                text += " — 系统没能建立连接（扩展可能已崩溃）"
-            case .configurationStale:
-                text += " — VPN 配置过期，需重新保存"
-            case .configurationReadWriteFailed:
-                text += " — 读写 VPN 配置失败"
-            case .configurationUnknown:
-                text += " — 未知配置错误"
-            @unknown default:
-                break
+        // Matched by domain string and raw code: the numeric values are the
+        // documented NEVPNError order and do not depend on how a given SDK names
+        // the Swift cases.
+        if ns.domain == "NEVPNErrorDomain" {
+            switch ns.code {
+            case 1: text += " — VPN 配置无效（描述文件 / 扩展没被系统接受）"
+            case 2: text += " — VPN 配置被禁用"
+            case 3: text += " — 系统没能建立连接（扩展很可能启动即退出）"
+            case 4: text += " — VPN 配置过期，需要重新保存"
+            case 5: text += " — 读写 VPN 配置失败"
+            case 6: text += " — 未知配置错误"
+            default: break
             }
         }
         return text

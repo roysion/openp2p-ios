@@ -49,12 +49,15 @@ enum TunnelDiagnostics {
         let line = "\(stamp) [\(scope)] \(message)\n"
         guard let data = line.data(using: .utf8) else { return }
         let url = logURL(profileID)
+        // Trim before opening for append: rewriting the file while a second
+        // handle points at it would leave that handle writing into an inode
+        // nobody can read any more.
+        trimIfNeeded(url)
 
         if let handle = try? FileHandle(forWritingTo: url) {
             defer { try? handle.close() }
             _ = try? handle.seekToEnd()
             try? handle.write(contentsOf: data)
-            trim(url)
         } else {
             try? data.write(to: url, options: .atomic)
         }
@@ -140,7 +143,7 @@ enum TunnelDiagnostics {
     }
 
     /// Keeps the trace bounded without ever losing the newest lines.
-    private static func trim(_ url: URL) {
+    private static func trimIfNeeded(_ url: URL) {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
               let size = attributes[.size] as? UInt64, size > maxBytes else { return }
         guard let handle = try? FileHandle(forReadingFrom: url) else { return }
