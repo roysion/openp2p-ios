@@ -100,16 +100,24 @@ func RunAsModule(baseDir string, token string, nodeName string, bw int, logLevel
 		gLog.e("ios: no token, refusing to start")
 		return nil
 	}
-	// The node name decides which SDWAN entry this device is matched against
-	// on the Swift side: `TunnelNetworking.build` looks the profile's node up in
-	// the membership list, so the core must register under exactly that name or
-	// the tunnel never gets a route. Without this it fell back to os.Hostname(),
-	// which is "localhost" in an app extension - taken on the server, so the
-	// client looked for a different name than the one in the SDWAN push.
-	if nodeName != "" && len(nodeName) >= MinNodeNameLen {
+	// The node name decides which SDWAN entry this device is matched against on
+	// the Swift side: `TunnelNetworking.build` looks the node up in the
+	// membership list, so the name the interface is built from has to be the one
+	// actually registered.
+	//
+	// Only adopt the profile's name when the core has none of its own. The server
+	// appends a suffix when a name is taken (`localhost` -> `localhost-hF9JZUxi`)
+	// and that suffixed name is what the console lists in the network; overwriting
+	// it on every launch would rename the node out of its own network and leave
+	// the SDWAN push returning `{"Nodes": null}`. A node that has never had a name
+	// still records `os.Hostname()`, which is "localhost" in an app extension -
+	// that is the value worth replacing.
+	host, _ := os.Hostname()
+	current := gConf.Network.Node
+	if nodeName != "" && len(nodeName) >= MinNodeNameLen && (current == "" || current == host) {
 		gConf.setNode(nodeName)
 	}
-	gLog.i("ios: node %q id=%d", gConf.Network.Node, gConf.nodeID())
+	gLog.i("ios: node %q (profile %q host %q) id=%d", gConf.Network.Node, nodeName, host, gConf.nodeID())
 	// gLog.setLevel(LogLevel(logLevel))
 	gConf.setShareBandwidth(bw)
 	gLog.i("openp2p start. version: %s", OpenP2PVersion)
