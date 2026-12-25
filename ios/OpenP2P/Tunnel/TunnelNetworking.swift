@@ -137,7 +137,13 @@ enum TunnelNetworking {
         let interfaceMask = addressOutsideSubnet ? "255.255.255.255" : subnet.maskDotted
 
         let mtu = max(1280, min(cfg.mtu ?? 1420, 1420))
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: gateway)
+        // `tunnelRemoteAddress` takes a bare address; the server sends "10.2.3.254/24"
+        // and passing that straight through makes iOS reject the whole settings object
+        // with "Invalid NETunnelNetworkSettings tunnelRemoteAddress" - which reads like
+        // a tunnel that connects but carries nothing, because the route-less minimal
+        // fallback then takes over.
+        let gatewayHost = String(gateway.split(separator: "/")[0])
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: gatewayHost)
         settings.mtu = NSNumber(value: mtu)
 
         let ipv4 = NEIPv4Settings(addresses: [me.ip], subnetMasks: [interfaceMask])

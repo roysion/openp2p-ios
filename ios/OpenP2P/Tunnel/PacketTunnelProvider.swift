@@ -394,11 +394,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             var starved = 0
             while self.running {
                 autoreleasepool {
-                    // A timeout is not an error and must not end the loop: the
-                    // core only emits packets when a peer sends one, and ending
-                    // the pump on the first idle stretch silently kills every
-                    // later reply - the tunnel stays "connected" while nothing
-                    // ever comes back through it.
+                    // A 400 ms timeout is the normal case: the core only has a
+                    // packet when a peer sent one. The guard returns from this
+                    // iteration, not from the pump, and the counter is what tells
+                    // "no traffic" apart from "the pump died".
                     guard let packet = self.bridge.readPacket(timeoutMs: 400), !packet.isEmpty else {
                         starved += 1
                         return
