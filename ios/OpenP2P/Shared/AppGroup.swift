@@ -61,6 +61,20 @@ enum AppGroup {
         return dir.appendingPathComponent("\(profileID.uuidString).json")
     }
 
+    /// Where the extension records the routes it actually put into effect.
+    ///
+    /// iOS gives a third-party extension no way to read the kernel routing
+    /// table, so this file is the closest thing to "is my route in effect":
+    /// it is written from the exact object handed to
+    /// `setTunnelNetworkSettings`, after the system accepted it. A route missing
+    /// here was never requested; a route present here but not working is a
+    /// problem on the far side of the tunnel.
+    static func routeConfigURL(_ profileID: UUID) -> URL {
+        let dir = container.appendingPathComponent("status", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("\(profileID.uuidString).routes.json")
+    }
+
     static var activeProfileURL: URL { container.appendingPathComponent("active-profile") }
 
     static func write<T: Encodable>(_ value: T, to url: URL) {
@@ -80,6 +94,20 @@ enum AppGroup {
     static func remove(_ url: URL) {
         try? FileManager.default.removeItem(at: url)
     }
+}
+
+/// The route table the extension last applied, as handed to the system.
+struct RouteSnapshot: Codable {
+    var appliedAt: String
+    var tag: String
+    var virtualIPv4: String
+    var mtu: Int
+    var included: [String]
+    var excluded: [String]
+    /// Networks this device already owned, which decided the subtraction.
+    var localNets: [String]
+    /// Resources dropped because they collided with one of `localNets`.
+    var skipped: [String]
 }
 
 /// Small logging shim so the app and the extension share one prefix format.
