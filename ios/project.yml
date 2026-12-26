@@ -23,8 +23,8 @@ settings:
     # Team comes from Config/Signing.xcconfig and can be overridden on the
     # xcodebuild command line (CI does exactly that).
     DEVELOPMENT_TEAM: $(TEAM_ID)
-    MARKETING_VERSION: "1.0.11"
-    CURRENT_PROJECT_VERSION: "12"
+    MARKETING_VERSION: "1.0.12"
+    CURRENT_PROJECT_VERSION: "13"
 
 targets:
   OpenP2P:

@@ -43,6 +43,42 @@ type sdwanNode struct {
 	id   uint64
 }
 
+// nodeStat counts what the data path did for one member.
+//
+// This exists because "the tunnel is up and the host does not answer" could not
+// be narrowed down from a log: the pump counters only covered the first thirty
+// seconds of a session, and nothing recorded whether a packet was ever handed to
+// a particular peer. With tx/rx/drop per member the export answers it directly -
+// tx>0 with rx==0 means the packet left and the far side stayed silent, while
+// tx==0 means it never reached the router at all.
+type nodeStat struct {
+	tx     atomic.Uint64
+	rx     atomic.Uint64
+	drop   atomic.Uint64
+	lastTx atomic.Int64 // unix nanoseconds
+	lastRx atomic.Int64
+}
+
+var nodeStats sync.Map // map[uint64]*nodeStat
+
+func nodeStatFor(id uint64) *nodeStat {
+	if v, ok := nodeStats.Load(id); ok {
+		if s, ok := v.(*nodeStat); ok {
+			return s
+		}
+	}
+	fresh := &nodeStat{}
+	actual, _ := nodeStats.LoadOrStore(id, fresh)
+	return actual.(*nodeStat)
+}
+
+func resetNodeStats() {
+	nodeStats.Range(func(key, _ interface{}) bool {
+		nodeStats.Delete(key)
+		return true
+	})
+}
+
 type p2pSDWAN struct {
 	tun           *optun
 	tunErr        string
@@ -63,6 +99,9 @@ func (s *p2pSDWAN) reset() {
 	})
 	// clear internel route
 	s.internalRoute = NewIPTree("")
+	// Counters belong to one membership: after a reset the addresses below are
+	// rebuilt, and a member that no longer exists must not keep its totals.
+	resetNodeStats()
 	// clear p2papp
 	for _, node := range gConf.getSDWAN().Nodes {
 		gConf.delete(AppConfig{SrcPort: 0, PeerNode: node.Name})
@@ -271,11 +310,21 @@ func (s *p2pSDWAN) routeTunPacket(p []byte, head *PacketHeader) {
 
 	err := GNetwork.WriteNode(node.id, p)
 	if err != nil {
+		if s := nodeStatFor(node.id); s != nil {
+			s.drop.Add(1)
+		}
 		if n := routeMissApp.Add(1); n%200 == 1 {
 			gLog.w("sdwan: route %s -> %s has no live app, %d packets dropped so far: %s",
 				dst.String(), node.name, n, err)
 		}
 		gLog.dev("write packet to %s fail: %s", node.name, err)
+		return
+	}
+	// Recorded only on success: a write that returned an error never left, and
+	// counting it as sent would blame the peer for a local failure.
+	if s := nodeStatFor(node.id); s != nil {
+		s.tx.Add(1)
+		s.lastTx.Store(time.Now().UnixNano())
 	}
 }
 

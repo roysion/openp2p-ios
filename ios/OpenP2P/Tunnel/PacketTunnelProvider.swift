@@ -524,8 +524,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             var beat = 0
             while let self, self.running {
                 self.publishStatus()
-                if beat < 15 {
-                    beat += 1
+                beat += 1
+                // Verbose for the first thirty seconds, then one line every
+                // thirty for as long as the tunnel runs.
+                //
+                // This used to stop at beat 15. That made every counter in it a
+                // measurement of the startup window - taken before any peer
+                // tunnel exists and before anyone pings - so flow= and tun= read
+                // 0/0 in every report regardless of whether traffic was flowing.
+                // Four rounds of diagnosis treated that zero as evidence.
+                let verbose = beat <= 15
+                if verbose || beat % 15 == 0 {
                     // Returning freed spans to the OS is the only lever against a
                     // jetsam kill from Go: the runtime keeps released memory
                     // mapped, and the limit is on footprint, not on live heap.
@@ -537,7 +546,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         pressure = " pressure=\(before / 1_048_576)->\(after / 1_048_576)MB"
                     }
                     let snapshot = self.bridge.status()
-                    TunnelDiagnostics.log("ext", "hb \(beat) mem=\(TaskMemory.summary()) "
+                    TunnelDiagnostics.log("ext", "hb \(beat)\(verbose ? "" : " tick") "
+                                          + "mem=\(TaskMemory.summary()) "
                                           + "settings=\(self.networkSettingsApplied ? "up" : "down")"
                                           + " flow=rx\(self.flowRxPackets)/tx\(self.pumpTxPackets)"
                                           + " tun=\(snapshot.tunRxBytes)/\(snapshot.tunTxBytes)"

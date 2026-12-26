@@ -912,6 +912,14 @@ func (t *P2PTunnel) handleNodeDataMP(head *openP2PHeader, body []byte) {
 		gLog.e("handleNodeDataMP peer not found,from=%s nodeID=%d, seq=%d", t.config.LogPeerNode(), fromNodeID, seq)
 		return
 	}
+	// Attribute the packet to the member, not to the tunnel. On a relay tunnel
+	// t.config.PeerNode is the relay node, so counting by it would credit another
+	// machine's traffic to the relay and leave the member at zero received while
+	// its replies were actually arriving.
+	if s := nodeStatFor(NodeNameToID(app.config.PeerNode)); s != nil {
+		s.rx.Add(1)
+		s.lastRx.Store(time.Now().UnixNano())
+	}
 	// ndmp := NodeDataMPHeader{fromNodeID: gConf.Network.nodeID, seq: seq}
 	app.handleNodeDataMP(seq, body[16:], t)
 

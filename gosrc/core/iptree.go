@@ -185,6 +185,14 @@ func NewIPTree(ips string) *IPTree {
 	}
 	ipArr := strings.Split(ips, ",")
 	for _, ip := range ipArr {
+		// A blank entry would otherwise parse to 0.0.0.0 and install a real
+		// 0.0.0.0-0.0.0.0 range holding a nil value. NewIPTree("") is the common
+		// case - every app with no whitelist gets one - so this put a phantom
+		// "route" with no owner in the tree, visible in a dump and matched by any
+		// lookup for 0.0.0.0.
+		if ip = strings.TrimSpace(ip); ip == "" {
+			continue
+		}
 		if strings.Contains(ip, "/") { // x.x.x.x/24
 			_, ipNet, err := net.ParseCIDR(ip)
 			if err != nil {

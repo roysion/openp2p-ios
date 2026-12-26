@@ -273,25 +273,35 @@ func IOSStatusJSON() string {
 // summarised so a missing entry is visible as a missing entry.
 func IOSDiagJSON() string {
 	type memberView struct {
-		Name      string   `json:"name"`
-		IP        string   `json:"ip"`
-		Resource  string   `json:"resource,omitempty"`
-		Enable    int32    `json:"enable"`
-		ID        uint64   `json:"id"`
-		IsSelf    bool     `json:"isSelf"`
-		WeConnect bool     `json:"weInitiate"`
-		HasApp    bool     `json:"hasApp"`
-		AppName   string   `json:"appName,omitempty"`
-		AppErr    string   `json:"appErr,omitempty"`
-		TunnelNum int      `json:"tunnelNum,omitempty"`
-		LiveTuns  int      `json:"liveTunnels"`
-		LinkModes []string `json:"linkModes,omitempty"`
-		RelayMode []string `json:"relayModes,omitempty"`
-		RelayNode []string `json:"relayNodes,omitempty"`
-		HbAgeMs   []int64  `json:"tunnelHbAgeMs,omitempty"`
-		Rtids     []uint64 `json:"relayTunnelIDs,omitempty"`
-		HasRoute  bool     `json:"overlayRoutePresent"`
-		RouteSpan string   `json:"overlayRouteSpan,omitempty"`
+		Name     string `json:"name"`
+		IP       string `json:"ip"`
+		Resource string `json:"resource,omitempty"`
+		// NodeEnable is the membership's own switch from the server, which is a
+		// different thing from whether this client built an app or has a tunnel.
+		NodeEnable int32    `json:"nodeEnable"`
+		ID         uint64   `json:"id"`
+		IsSelf     bool     `json:"isSelf"`
+		WeConnect  bool     `json:"weInitiate"`
+		HasApp     bool     `json:"hasApp"`
+		AppName    string   `json:"appName,omitempty"`
+		AppErr     string   `json:"appErr,omitempty"`
+		TunnelNum  int      `json:"tunnelNum,omitempty"`
+		LiveTuns   int      `json:"liveTunnels"`
+		LinkModes  []string `json:"linkModes,omitempty"`
+		RelayMode  []string `json:"relayModes,omitempty"`
+		RelayNode  []string `json:"relayNodes,omitempty"`
+		HbAgeMs    []int64  `json:"tunnelHbAgeMs,omitempty"`
+		Rtids      []uint64 `json:"relayTunnelIDs,omitempty"`
+		HasRoute   bool     `json:"overlayRoutePresent"`
+		RouteSpan  string   `json:"overlayRouteSpan,omitempty"`
+		// What the data path actually did for this member, which the tunnel
+		// counters cannot show: a live tunnel with tx>0 and rx==0 has sent
+		// packets the peer never answered, and tx==0 means nothing was ever
+		// handed over.
+		TxPackets    uint64 `json:"txPackets"`
+		RxPackets    uint64 `json:"rxPackets"`
+		DroppedCount uint64 `json:"droppedPackets"`
+		LastRxAgeMs  int64  `json:"lastRxAgeMs"`
 	}
 	type routeView struct {
 		Span   string `json:"span"`
@@ -314,16 +324,21 @@ func IOSDiagJSON() string {
 		UnderlaySrv int    `json:"isUnderlayServer"`
 	}
 	type appView struct {
-		ID        uint64 `json:"id"`
-		AppName   string `json:"appName,omitempty"`
-		PeerNode  string `json:"peerNode"`
-		Protocol  string `json:"protocol,omitempty"`
-		SrcPort   int    `json:"srcPort"`
-		IsMemApp  bool   `json:"isSdwanMember"`
-		Enabled   int    `json:"enabled"`
-		Active    bool   `json:"active"`
-		TunnelNum int    `json:"tunnelNum"`
-		Err       string `json:"err,omitempty"`
+		ID       uint64 `json:"id"`
+		AppName  string `json:"appName,omitempty"`
+		PeerNode string `json:"peerNode"`
+		Protocol string `json:"protocol,omitempty"`
+		SrcPort  int    `json:"srcPort"`
+		IsMemApp bool   `json:"isSdwanMember"`
+		// AppEnabled is the app's own switch. For a membership app this is
+		// irrelevant to reachability; an app created from a peer's push starts at
+		// 0 and still carries traffic, so reading it as "disabled" sends the
+		// investigation to the wrong place.
+		AppEnabled int    `json:"appEnabled"`
+		Active     bool   `json:"active"`
+		TunnelNum  int    `json:"tunnelNum"`
+		Err        string `json:"err,omitempty"`
+		RoutedAs   uint64 `json:"routedAsID"`
 	}
 	type netView struct {
 		NodeName        string `json:"nodeName"`
@@ -455,13 +470,23 @@ func IOSDiagJSON() string {
 			}
 			nid := NodeNameToID(node.Name)
 			mv := memberView{
-				Name:      node.Name,
-				IP:        node.IP,
-				Resource:  node.Resource,
-				Enable:    node.Enable,
-				ID:        nid,
-				IsSelf:    node.Name == gConf.Network.Node,
-				WeConnect: selfID > nid,
+				Name:       node.Name,
+				IP:         node.IP,
+				Resource:   node.Resource,
+				NodeEnable: node.Enable,
+				ID:         nid,
+				IsSelf:     node.Name == gConf.Network.Node,
+				WeConnect:  selfID > nid,
+			}
+			if st := nodeStatFor(nid); st != nil {
+				mv.TxPackets = st.tx.Load()
+				mv.RxPackets = st.rx.Load()
+				mv.DroppedCount = st.drop.Load()
+				if ts := st.lastRx.Load(); ts > 0 {
+					mv.LastRxAgeMs = time.Since(time.Unix(0, ts)).Milliseconds()
+				} else {
+					mv.LastRxAgeMs = -1
+				}
 			}
 			if ipNum, err := inetAtoN(node.IP); err == nil {
 				if v, ok := s.internalRoute.Load(ipNum); ok {
@@ -550,16 +575,17 @@ func IOSDiagJSON() string {
 				return true
 			}
 			out.Apps = append(out.Apps, appView{
-				ID:        app.id,
-				AppName:   app.config.AppName,
-				PeerNode:  app.config.PeerNode,
-				Protocol:  app.config.Protocol,
-				SrcPort:   app.config.SrcPort,
-				IsMemApp:  app.config.SrcPort == 0,
-				Enabled:   app.config.Enabled,
-				Active:    app.IsActive(),
-				TunnelNum: app.tunnelNum,
-				Err:       app.config.errMsg,
+				ID:         app.id,
+				AppName:    app.config.AppName,
+				PeerNode:   app.config.PeerNode,
+				Protocol:   app.config.Protocol,
+				SrcPort:    app.config.SrcPort,
+				IsMemApp:   app.config.SrcPort == 0,
+				AppEnabled: app.config.Enabled,
+				Active:     app.IsActive(),
+				TunnelNum:  app.tunnelNum,
+				Err:        app.config.errMsg,
+				RoutedAs:   NodeNameToID(app.config.PeerNode),
 			})
 			return true
 		})
