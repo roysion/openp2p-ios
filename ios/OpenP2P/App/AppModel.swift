@@ -889,8 +889,8 @@ final class AppModel: ObservableObject {
         parts.append(TunnelXray.renderInterfaces())
 
         parts.append("")
-        parts.append("=== 3. kernel IPv4 routing table ===")
-        parts.append(TunnelXray.renderRoutes())
+        parts.append("=== 3. routes in effect (written by the extension) ===")
+        parts.append(TunnelXray.renderAppliedRoutes(profileID: profileID))
 
         parts.append("")
         parts.append("=== 4. extension trace (app + extension) ===")
