@@ -295,8 +295,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 guard !self.networkSettingsApplied else { completion(nil); return }
                 self.setSettingsWithFallback(TunnelNetworking.fallbackSettings(mtu: self.currentMTU),
                                              tag: "fallback",
-                                             profileID: profileID,
-                                             completion: completion)
+                                             profileID: profileID) { error in
+                    if error == nil {
+                        // The route-less interface is a real state, not a
+                        // placeholder: record it so an export taken before the
+                        // membership lands says "no routes yet" instead of
+                        // showing nothing at all.
+                        self.recordRoutes(tag: "fallback",
+                                          virtualIPv4: self.currentIPv4 ?? "",
+                                          mtu: self.currentMTU,
+                                          included: [],
+                                          excluded: [])
+                    }
+                    completion(error)
+                }
                 return
             }
 
@@ -340,6 +352,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                 + result.skippedResources.joined(separator: ","),
                                 profileID: profileID)
                         }
+                        self.recordRoutes(tag: "sdwan",
+                                          virtualIPv4: result.virtualIPv4,
+                                          mtu: result.config.mtu ?? self.currentMTU,
+                                          included: result.includedRoutes,
+                                          excluded: result.excludedRoutes,
+                                          localNets: result.localNets,
+                                          skipped: result.skippedResources)
                         Log.tunnel.info("tunnel up virtualIP=\(result.virtualIPv4, privacy: .public) routes=\(result.includedRoutes.joined(separator: ","), privacy: .public)")
                     }
                     completion(error)
@@ -367,6 +386,31 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
             }
         }
+    }
+
+    /// Persists the route table this extension just put into effect.
+    ///
+    /// Written after `setTunnelNetworkSettings` succeeded, so every entry below
+    /// is something the system accepted. An export that shows a member's subnet
+    /// missing here proves the route was never requested - which is a different
+    /// fault from a route that is present and still does not work.
+    private func recordRoutes(tag: String,
+                              virtualIPv4: String,
+                              mtu: Int,
+                              included: [String],
+                              excluded: [String],
+                              localNets: [String] = [],
+                              skipped: [String] = []) {
+        guard let profileID = tunnelConfig?.profileID else { return }
+        let snapshot = RouteSnapshot(appliedAt: ISO8601DateFormatter().string(from: Date()),
+                                     tag: tag,
+                                     virtualIPv4: virtualIPv4,
+                                     mtu: mtu,
+                                     included: included,
+                                     excluded: excluded,
+                                     localNets: localNets,
+                                     skipped: skipped)
+        AppGroup.write(snapshot, to: AppGroup.routeConfigURL(profileID))
     }
 
     /// Applies one settings object, and on rejection retries with the minimal
