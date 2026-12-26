@@ -1,15 +1,22 @@
 import Darwin
 import Foundation
 
-/// Local network and routing snapshot, collected in the app process.
+/// Local network and effective-route snapshot, collected in the app process.
 ///
-/// The extension reports what it *configured*; this reports what the kernel
-/// *has*. The two disagree in exactly the cases that are hard to see from a log:
-/// a route the system refused, an interface without an address, a tunnel that
-/// came up on the wrong family. Everything here only reads state, and every
-/// failure is reported as text rather than dropped - on a shipping device the
-/// `sysctl` call for the routing table is the one most likely to be denied, and
-/// "denied" is itself a useful answer.
+/// Two sections, and the split matters:
+///
+///   • **interfaces** come from `getifaddrs`, which is public API and returns
+///     what the kernel actually has - whether the utun exists, what address it
+///     carries, whether it is up.
+///   • **routes** come from the extension's own record of what it handed to
+///     `setTunnelNetworkSettings` and had accepted. iOS exposes no way for a
+///     third-party extension to read the kernel routing table: `NET_RT_DUMP`
+///     needs `<net/route.h>` types and a privilege the sandbox does not grant,
+///     so asking for it would either fail to build or fail to run. Reporting the
+///     applied table is the honest substitute, and for the question that
+///     matters - "is this peer's subnet in the tunnel" - it is the better answer
+///     anyway, because it distinguishes "never requested" from "requested and
+///     rejected" from "requested, in effect".
 enum TunnelXray {
 
     // MARK: - Interfaces
@@ -33,10 +40,10 @@ enum TunnelXray {
         return parts.isEmpty ? "-" : parts.joined(separator: "|")
     }
 
-    /// One four-byte address rendered in dotted order.
+    /// One four-byte address in dotted order.
     ///
     /// `sin_addr` is stored in network byte order, so the in-memory bytes are
-    /// already the octets in the order they are printed; reading the field as a
+    /// already the octets in the order they are printed. Reading the field as a
     /// `UInt32` instead would reverse them on an ARM host.
     private static func dotted(_ storage: in_addr) -> String {
         withUnsafeBytes(of: storage) { raw -> String in
@@ -100,128 +107,6 @@ enum TunnelXray {
         return rows
     }
 
-    // MARK: - IPv4 routing table
-
-    struct Route {
-        var destination: String
-        var gateway: String
-        var netmask: String
-        var flags: String
-        var interfaceIndex: Int
-    }
-
-    static func routeFlagsText(_ raw: Int32) -> String {
-        var parts: [String] = []
-        if raw & RTF_UP != 0 { parts.append("UP") }
-        if raw & RTF_GATEWAY != 0 { parts.append("GATEWAY") }
-        if raw & RTF_HOST != 0 { parts.append("HOST") }
-        if raw & RTF_REJECT != 0 { parts.append("REJECT") }
-        if raw & RTF_DYNAMIC != 0 { parts.append("DYNAMIC") }
-        if raw & RTF_MODIFIED != 0 { parts.append("MODIFIED") }
-        if raw & RTF_STATIC != 0 { parts.append("STATIC") }
-        if raw & RTF_BLACKHOLE != 0 { parts.append("BLACKHOLE") }
-        // RTF_IFSCOPE is not exported by every SDK; the documented value is
-        // stable, so name it here rather than risk a missing-symbol build error.
-        let rtfIfScope: Int32 = 0x1000000
-        if raw & rtfIfScope != 0 { parts.append("IFSCOPE") }
-        return parts.isEmpty ? "-" : parts.joined(separator: "|")
-    }
-
-    /// Reads `NET_RT_DUMP` for AF_INET.
-    ///
-    /// Returns the rows plus a non-nil reason when the read itself failed, so a
-    /// sandbox or entitlement denial is distinguishable from an empty table.
-    static func routesV4() -> (routes: [Route], error: String?) {
-        var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_DUMP, 0]
-        var needed = 0
-        errno = 0
-        if sysctl(&mib, u_int(mib.count), nil, &needed, nil, 0) < 0 {
-            return ([], "sysctl(NET_RT_DUMP) size probe failed: errno \(errno) (\(errnoText()))")
-        }
-        guard needed > 0 else {
-            return ([], "sysctl(NET_RT_DUMP) reported an empty table")
-        }
-
-        var buffer = [UInt8](repeating: 0, count: needed)
-        var readFailure: Int32 = 0
-        buffer.withUnsafeMutableBytes { raw in
-            var length = needed
-            errno = 0
-            if sysctl(&mib, u_int(mib.count), raw.baseAddress, &length, nil, 0) < 0 {
-                readFailure = errno
-            } else {
-                needed = length
-            }
-        }
-        if readFailure != 0 {
-            return ([], "sysctl(NET_RT_DUMP) read failed: errno \(readFailure)")
-        }
-
-        var routes: [Route] = []
-        let headerSize = MemoryLayout<rt_msghdr>.size
-        buffer.withUnsafeBytes { raw in
-            var offset = 0
-            while offset + headerSize <= needed {
-                let header = raw.loadUnaligned(fromByteOffset: offset, as: rt_msghdr.self)
-                let messageLength = Int(header.rtm_msglen)
-                guard messageLength > headerSize, offset + messageLength <= needed else { break }
-                let messageEnd = offset + messageLength
-                var cursor = offset + headerSize
-
-                // Walk every sockaddr in the message in bit order, including the
-                // ones this reader ignores. Skipping one would desynchronise the
-                // cursor and attribute the next entry's gateway to this one.
-                func takeIPv4Address() -> String? {
-                    guard cursor + 2 <= messageEnd else { return nil }
-                    let addressLength = Int(raw.loadUnaligned(fromByteOffset: cursor, as: UInt8.self))
-                    let family = Int32(raw.loadUnaligned(fromByteOffset: cursor + 1, as: UInt8.self))
-                    guard addressLength > 0, cursor + addressLength <= messageEnd else {
-                        cursor = messageEnd
-                        return nil
-                    }
-                    defer { cursor += addressLength }
-                    guard family == AF_INET, addressLength >= MemoryLayout<sockaddr_in>.size else {
-                        return nil
-                    }
-                    let sockaddr = raw.loadUnaligned(fromByteOffset: cursor, as: sockaddr_in.self)
-                    return dotted(sockaddr.sin_addr)
-                }
-
-                var destination = ""
-                var gateway = ""
-                var netmask = ""
-                let present = header.rtm_addrs
-                for bit in 0..<8 {
-                    guard present & (Int32(1) << Int32(bit)) != 0 else { continue }
-                    let text = takeIPv4Address()
-                    switch bit {
-                    case 0: destination = text ?? ""
-                    case 1: gateway = text ?? ""
-                    case 2: netmask = text ?? ""
-                    default: break
-                    }
-                }
-
-                // An entry without a destination is kernel bookkeeping, not a
-                // route a packet can ever match.
-                if !destination.isEmpty {
-                    routes.append(Route(destination: destination,
-                                        gateway: gateway,
-                                        netmask: netmask,
-                                        flags: routeFlagsText(header.rtm_flags),
-                                        interfaceIndex: Int(header.rtm_index)))
-                }
-                offset = messageEnd
-            }
-        }
-        return (routes, nil)
-    }
-
-    private static func errnoText() -> String {
-        guard let text = strerror(errno) else { return "unknown" }
-        return String(cString: text)
-    }
-
     // MARK: - Rendering
 
     private static func pad(_ text: String, _ width: Int) -> String {
@@ -241,20 +126,30 @@ enum TunnelXray {
         return out.joined(separator: "\n")
     }
 
-    static func renderRoutes() -> String {
-        let (rows, error) = routesV4()
-        if let error {
-            return "routing table unavailable: \(error)"
+    /// Renders the route table the extension last applied, or says why there is
+    /// none. The absence is itself the finding: it means the membership never
+    /// reached the extension, so no peer subnet was ever routed.
+    static func renderAppliedRoutes(profileID: UUID?) -> String {
+        guard let profileID else { return "(no active profile)" }
+        let url = AppGroup.routeConfigURL(profileID)
+        guard let snapshot = AppGroup.read(RouteSnapshot.self, from: url) else {
+            return "no route snapshot recorded - the extension has not applied a "
+                 + "tunnel configuration for this profile since it last started"
         }
-        guard !rows.isEmpty else { return "routing table read returned no IPv4 entries" }
-        var out = [pad("destination", 20) + pad("gateway", 17) + pad("netmask", 17)
-                   + pad("ifindex", 9) + "flags"]
-        for row in rows {
-            out.append(pad(row.destination, 20)
-                       + pad(row.gateway.isEmpty ? "-" : row.gateway, 17)
-                       + pad(row.netmask.isEmpty ? "-" : row.netmask, 17)
-                       + pad(String(row.interfaceIndex), 9)
-                       + row.flags)
+        var out: [String] = []
+        out.append("applied at : \(snapshot.appliedAt)")
+        out.append("settings   : \(snapshot.tag)")
+        out.append("virtual IP : \(snapshot.virtualIPv4.isEmpty ? "-" : snapshot.virtualIPv4)")
+        out.append("mtu        : \(snapshot.mtu)")
+        out.append("included   : \(snapshot.included.isEmpty ? "(none)" : snapshot.included.joined(separator: ", "))")
+        out.append("excluded   : \(snapshot.excluded.isEmpty ? "(none)" : snapshot.excluded.joined(separator: ", "))")
+        out.append("local nets : \(snapshot.localNets.isEmpty ? "(none)" : snapshot.localNets.joined(separator: ", "))")
+        out.append("skipped    : \(snapshot.skipped.isEmpty ? "(none)" : snapshot.skipped.joined(separator: ", "))")
+        if snapshot.tag == "fallback" || snapshot.tag == "minimal" {
+            out.append("")
+            out.append("NOTE: this is the route-less interface. `included` is empty because the")
+            out.append("      SDWAN membership has not been applied yet, so nothing is routed")
+            out.append("      into the tunnel and the core cannot receive peer traffic.")
         }
         return out.joined(separator: "\n")
     }
