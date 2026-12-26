@@ -128,6 +128,12 @@ func Call(request string) (out string) {
 	case "log":
 		return okString(core.IOSLogTail(argInt(env, "maxBytes", 96*1024)))
 
+	case "clearLog":
+		if err := core.IOSClearLog(); err != nil {
+			return encode(reply{OK: false, Error: err.Error()})
+		}
+		return okNil()
+
 	case "freeOSMemory":
 		core.IOSFreeOSMemory()
 		return okNil()

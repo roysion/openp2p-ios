@@ -459,6 +459,29 @@ func IOSLogTail(maxBytes int) string {
 	return string(buf[:n])
 }
 
+// IOSClearLog empties the client log for the diagnostics screen.
+//
+// The live file is truncated in place, never removed. The logger holds its
+// descriptor open with O_APPEND, so unlinking the path would leave every later
+// line going into an inode no reader can open again - and the next tail would
+// come back empty forever, which reads as "logging stopped" rather than "the
+// log was cleared". Truncating resets the end-of-file, and O_APPEND puts the
+// next write back at 0.
+//
+// The rotated backup is removed outright: rotate() closed it, so nothing holds
+// it open.
+func IOSClearLog() error {
+	dir := "log"
+	live := filepath.Join(dir, ProductName+".log")
+	if err := os.Truncate(live, 0); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Remove(live + ".0"); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 // IOSSetIPv6Translate turns the stateless ULA-to-IPv4 translation on or off.
 //
 // openp2p's SDWAN membership is IPv4-only, so an IPv6 packet for a peer ULA has

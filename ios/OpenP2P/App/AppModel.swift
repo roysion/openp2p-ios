@@ -131,6 +131,17 @@ final class AppModel: ObservableObject {
                 }
             }
             .store(in: &cancellables)
+        // Republish every update state change through the model the views
+        // actually observe. `update` is its own ObservableObject and no view
+        // subscribes to it directly - the cards read `model.update.phase` - so
+        // without this line a phase change only became visible when some
+        // unrelated @Published value happened to refresh the screen. Progress
+        // for a fast download (7.5 MB finishes well inside the one-second
+        // polling tick) never appeared at all: it went 0% -> finished with
+        // nothing drawn in between.
+        update.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
         NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.beginBackgroundGrace() }
@@ -786,6 +797,46 @@ final class AppModel: ObservableObject {
             show(error.localizedDescription)
             return nil
         }
+    }
+
+    /// Empties every log the diagnostics screen reads: the extension trace, the
+    /// core log and its rotated backup, and the last-failure note.
+    ///
+    /// The core log is truncated in place rather than replaced. It is held open
+    /// for append by whichever process owns the core - the extension in VPN
+    /// mode, this app in forward mode - and an atomic rewrite would swap the
+    /// inode out from under that descriptor, so every later line would go
+    /// somewhere no reader can open. Truncating resets the end-of-file and the
+    /// append writes land at 0 again.
+    func clearLogs() async {
+        let profileID = activeProfile?.id
+
+        if let profileID {
+            let logDirectory = AppGroup.profileDirectory(profileID)
+                .appendingPathComponent("log", isDirectory: true)
+            let live = logDirectory.appendingPathComponent("openp2p.log")
+            if let handle = try? FileHandle(forWritingTo: live) {
+                try? handle.truncate(atOffset: 0)
+                try? handle.close()
+            }
+            try? FileManager.default.removeItem(at: logDirectory
+                .appendingPathComponent("openp2p.log.0"))
+        }
+
+        // The shared trace covers failures that happen before the extension knows
+        // which profile it is running, so it has to go as well.
+        TunnelDiagnostics.clear(profileID: profileID)
+        TunnelDiagnostics.clear(profileID: nil)
+        TunnelDiagnostics.clearFailure(profileID: profileID)
+
+        // Belt and braces: the core also drops its own rotated backup, which
+        // matters when its working directory is not the App Group container.
+        if tunnel.isConnected {
+            _ = await tunnel.send(action: "clearLog")
+        }
+
+        logText = ""
+        show(L10n.s("日志已清空", "Logs cleared"))
     }
 
     // MARK: - Helpers

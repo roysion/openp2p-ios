@@ -6,6 +6,7 @@ struct LogsView: View {
     @State private var loading = false
     @State private var autoScroll = true
     @State private var exportURL: URL?
+    @State private var confirmingClear = false
 
     private var lines: [String] {
         model.logText
@@ -42,6 +43,20 @@ struct LogsView: View {
             }
             .task { await refresh() }
             .onChange(of: model.logText) { _ in exportURL = nil }
+            .confirmationDialog(L10n.s("清空日志？", "Clear all logs?"),
+                                isPresented: $confirmingClear,
+                                titleVisibility: .visible) {
+                Button(L10n.s("清空", "Clear"), role: .destructive) {
+                    Task {
+                        await model.clearLogs()
+                        exportURL = nil
+                    }
+                }
+                Button(L10n.s("取消", "Cancel"), role: .cancel) {}
+            } message: {
+                Text(L10n.s("会清空核心日志、轮转备份和隧道诊断记录，已导出的 txt 不受影响。",
+                            "Removes the core log, its rotated backup and the tunnel diagnostics. Exported .txt files are untouched."))
+            }
         }
     }
 
@@ -68,6 +83,23 @@ struct LogsView: View {
             Text("\(lines.count) " + L10n.s("行", "lines"))
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.4))
+
+            Button {
+                confirmingClear = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "trash")
+                    Text(L10n.s("清空", "Clear"))
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Capsule().fill(Color.white.opacity(0.07)))
+                .foregroundStyle(Theme.danger.opacity(0.9))
+            }
+            .buttonStyle(.plain)
+            .disabled(lines.isEmpty)
+            .opacity(lines.isEmpty ? 0.4 : 1)
 
             Spacer()
 

@@ -536,15 +536,75 @@ struct SettingsView: View {
 
             switch model.update.phase {
             case .available(let release):
-                Text(L10n.s("发现新版本 \(release.version)，到「网络」页下载",
-                            "Version \(release.version) available — open the Network tab"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.online)
+                HStack(spacing: 8) {
+                    Text(L10n.s("发现新版本 \(release.version)",
+                                "Version \(release.version) available"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.online)
+                    Spacer()
+                    Button {
+                        model.downloadUpdate(release)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.down.to.line")
+                            Text(L10n.s("下载 IPA", "Download IPA"))
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(Theme.accent.opacity(0.16)))
+                        .foregroundStyle(Theme.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
             case .downloading(let fraction):
-                Text(L10n.s("正在下载 \(Int((fraction * 100).rounded()))%",
-                            "Downloading \(Int((fraction * 100).rounded()))%"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.45))
+                // The version row is where a user looks for updates, so the
+                // download has to be legible here and not only on the dashboard
+                // card: a percentage with no bar reads like nothing happened.
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text(L10n.s("正在下载 IPA", "Downloading IPA"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.5))
+                        Spacer()
+                        Text("\(Int((fraction * 100).rounded()))%")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(Theme.accent)
+                    }
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.08))
+                            Capsule()
+                                .fill(Theme.accent)
+                                .frame(width: max(3, geo.size.width * CGFloat(fraction)))
+                                .animation(.easeOut(duration: 0.18), value: fraction)
+                        }
+                    }
+                    .frame(height: 5)
+                }
+                .padding(.top, 2)
+            case .failed(let message):
+                // Without this the row rendered nothing on failure, so a download
+                // that never started looked exactly like a button that does not
+                // respond.
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Theme.relay)
+                    Text(message)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.5))
+                        .lineLimit(2)
+                    Spacer()
+                    Button {
+                        Task { await model.checkForUpdate() }
+                    } label: {
+                        Text(L10n.s("重试", "Retry"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Theme.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
             default:
                 EmptyView()
             }
