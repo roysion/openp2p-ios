@@ -54,6 +54,15 @@ enum TunnelNetworking {
         var virtualIPv6Prefix: String?
         var includedRoutes: [String]
         var excludedRoutes: [String]
+        // The route table is built by subtracting the device's own networks from
+        // the membership's, and that subtraction used to be silent. When the
+        // phone sits on the same LAN as the peer that advertises the subnet you
+        // are trying to reach, the resource is dropped and its traffic leaves on
+        // the physical interface instead - which reads as "the tunnel works,
+        // some hosts answer" while the core sees zero packets. Carry both lists
+        // out so the log can state which side of the subtraction a route fell on.
+        var localNets: [String] = []
+        var skippedResources: [String] = []
     }
 
     enum BuildError: LocalizedError {
@@ -149,6 +158,10 @@ enum TunnelNetworking {
         let ipv4 = NEIPv4Settings(addresses: [me.ip], subnetMasks: [interfaceMask])
         var included: [String] = [subnet.description]
         var excluded: [String] = []
+        // Every resource dropped by the overlap rule goes here with the network
+        // that displaced it and the peer that advertised it. Without that triple
+        // a missing route and a deliberately excluded one are the same log line.
+        var skipped: [String] = []
 
         // Every resource a peer advertises is reachable through that peer.
         for node in nodes {
@@ -158,14 +171,30 @@ enum TunnelNetworking {
                 // Skip resources that overlap a network this device is already
                 // attached to; routing them into the tunnel would blackhole
                 // them (same rule as the Go core's sdwan.init).
-                if localNets.contains(where: { $0.overlaps(cidr) }) { continue }
+                if let clash = localNets.first(where: { $0.overlaps(cidr) }) {
+                    skipped.append("\(cidr.description)~\(clash.description)@\(node.name)")
+                    continue
+                }
                 if !included.contains(cidr.description) { included.append(cidr.description) }
             }
         }
 
         // The tunnel must not capture the control server itself or the device's
         // own LAN, otherwise login traffic would loop back into the tunnel.
+        //
+        // The SDWAN subnet is the one exception and must never be excluded. iOS
+        // gives excludedRoutes precedence over includedRoutes, so a mobile
+        // carrier that hands the phone a 10.0.0.0/8 address subtracts 10.2.3.0/24
+        // - the entire overlay - and every member address leaves on the physical
+        // interface instead. The interface then logs "up" while flow= and tun=
+        // stay at zero for the life of the session. Membership addresses live in
+        // the same private space as carrier CGNAT, so this collision is the
+        // normal case on cellular, not an edge case.
         for local in localNets {
+            if local.overlaps(subnet) {
+                skipped.append("local:\(local.description)!\(subnet.description)")
+                continue
+            }
             if !excluded.contains(local.description) { excluded.append(local.description) }
         }
 
@@ -191,7 +220,9 @@ enum TunnelNetworking {
         return Result(settings: settings, config: cfg, virtualIPv4: me.ip,
                       virtualIPv6: ula?.address,
                       virtualIPv6Prefix: ula?.prefix,
-                      includedRoutes: included, excludedRoutes: excluded)
+                      includedRoutes: included, excludedRoutes: excluded,
+                      localNets: localNets.map { $0.description },
+                      skippedResources: skipped)
     }
 
     /// Minimal settings that carry the SDWAN address but no routes yet; used

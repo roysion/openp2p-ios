@@ -317,6 +317,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         // which only exist once a real membership has been
                         // applied - so it is enabled here, not at boot.
                         self.applyIPv6TranslationIfNeeded()
+                        // The one line that answers "why does nothing enter the
+                        // tunnel". `routes=` on its own cannot tell a route the
+                        // membership never sent from one this device subtracted
+                        // because it already owns that network; `local=` and
+                        // `skipped=` can.
+                        TunnelDiagnostics.log("ext",
+                            "routes applied: in=[\(result.includedRoutes.joined(separator: ","))]"
+                            + " out=[\(result.excludedRoutes.joined(separator: ","))]"
+                            + " local=[\(result.localNets.joined(separator: ","))]"
+                            + " skipped=[\(result.skippedResources.joined(separator: ","))]",
+                            profileID: profileID)
+                        if !result.skippedResources.isEmpty {
+                            // A resource that overlaps the phone's own LAN is
+                            // reachable on the physical interface and will never
+                            // show up in flow= or tun=. Say so once, by name, so
+                            // "peer hosts answer but the core is idle" stops
+                            // being mistaken for a broken tunnel.
+                            TunnelDiagnostics.log("ext",
+                                "\(result.skippedResources.count) peer resource(s) left on the physical interface"
+                                + " because this device already has that network: "
+                                + result.skippedResources.joined(separator: ","),
+                                profileID: profileID)
+                        }
                         Log.tunnel.info("tunnel up virtualIP=\(result.virtualIPv4, privacy: .public) routes=\(result.includedRoutes.joined(separator: ","), privacy: .public)")
                     }
                     completion(error)
