@@ -135,6 +135,12 @@ final class GoBridge {
         (call("log", ["maxBytes": maxBytes]) as? String) ?? ""
     }
 
+    /// Full data-path state as JSON: membership apps, live tunnels, and the
+    /// overlay route tree exactly as the router holds it.
+    func diagJSON() -> String {
+        (call("diag") as? String) ?? ""
+    }
+
     /// Asks the Go runtime to return freed spans to the OS. Cheap enough to call
     /// on a status tick, and the only lever available against a jetsam kill: the
     /// extension is killed on footprint, and Go holds released memory mapped.

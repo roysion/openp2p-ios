@@ -7,6 +7,8 @@ struct LogsView: View {
     @State private var autoScroll = true
     @State private var exportURL: URL?
     @State private var confirmingClear = false
+    @State private var diagURL: URL?
+    @State private var buildingDiag = false
 
     private var lines: [String] {
         model.logText
@@ -28,21 +30,49 @@ struct LogsView: View {
             .navigationTitle(L10n.s("日志", "Logs"))
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    if let url = exportURL {
-                        ShareLink(item: url) {
-                            Label(L10n.s("分享 txt", "Share .txt"), systemImage: "square.and.arrow.up")
+                    Menu {
+                        if let url = exportURL {
+                            ShareLink(item: url) {
+                                Label(L10n.s("分享日志 txt", "Share log .txt"),
+                                      systemImage: "doc.text")
+                            }
+                        } else {
+                            Button {
+                                Task { exportURL = await model.exportLogFile() }
+                            } label: {
+                                Label(L10n.s("导出日志 txt", "Export log .txt"),
+                                      systemImage: "doc.badge.arrow.up")
+                            }
                         }
-                    } else {
-                        Button {
-                            Task { exportURL = await model.exportLogFile() }
-                        } label: {
-                            Label(L10n.s("导出 txt", "Export .txt"), systemImage: "doc.badge.arrow.up")
+                        if let url = diagURL {
+                            ShareLink(item: url) {
+                                Label(L10n.s("分享诊断包", "Share diagnostics"),
+                                      systemImage: "waveform.path.ecg")
+                            }
+                        } else {
+                            Button {
+                                Task {
+                                    buildingDiag = true
+                                    diagURL = await model.exportDiagnostics()
+                                    buildingDiag = false
+                                }
+                            } label: {
+                                Label(L10n.s("导出诊断（隧道 + 路由 + 日志）",
+                                             "Export diagnostics (tunnels + routes + logs)"),
+                                      systemImage: "waveform.path.ecg")
+                            }
+                        }
+                    } label: {
+                        if buildingDiag {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "square.and.arrow.up")
                         }
                     }
                 }
             }
             .task { await refresh() }
-            .onChange(of: model.logText) { _ in exportURL = nil }
+            .onChange(of: model.logText) { _ in exportURL = nil; diagURL = nil }
             .confirmationDialog(L10n.s("清空日志？", "Clear all logs?"),
                                 isPresented: $confirmingClear,
                                 titleVisibility: .visible) {

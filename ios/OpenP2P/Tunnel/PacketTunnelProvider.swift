@@ -588,6 +588,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         case "log":
             let limit = Int(payload["maxBytes"] ?? "") ?? 96 * 1024
             return errorlessReply(["log": bridge.logTail(maxBytes: limit)])
+        case "diag":
+            return errorlessReply(["diag": bridge.diagJSON()])
         case "addApp":
             guard let raw = payload["json"], let app = PacketTunnelProvider.decodeForward(raw) else {
                 return errorReply("bad app payload")

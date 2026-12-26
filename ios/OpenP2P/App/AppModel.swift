@@ -839,6 +839,100 @@ final class AppModel: ObservableObject {
         show(L10n.s("日志已清空", "Logs cleared"))
     }
 
+    /// Builds one self-contained text report and returns its URL for sharing.
+    ///
+    /// Five sections, each answering a question the others cannot:
+    ///   • the core document says which member has an app and which route the
+    ///     router actually holds - "no app", "no tunnel" and "no route" are
+    ///     separate fields there;
+    ///   • interfaces and the kernel routing table say what the system granted,
+    ///     which is how a route the OS refused is told apart from one we never
+    ///     asked for;
+    ///   • the extension trace holds the route arithmetic
+    ///     (`in=/out=/local=/skipped=`) and the pump counters;
+    ///   • the core log holds what the protocol did about it.
+    ///
+    /// Collected in process order so a reader can follow it top to bottom.
+    func exportDiagnostics() async -> URL? {
+        let profileID = activeProfile?.id
+        var parts: [String] = []
+        let stamp = ISO8601DateFormatter().string(from: Date())
+
+        parts.append("=== openp2p iOS diagnostics ===")
+        parts.append("generated   : \(stamp)")
+        parts.append("app version : \(UpdateCenter.currentVersion) (\(UpdateCenter.currentBuild))")
+        parts.append("run mode    : \(runMode == .vpn ? "network-extension" : "forward-only")")
+        parts.append("tunnel      : \(tunnel.isConnected ? "connected" : "stopped")")
+        if let profile = activeProfile {
+            parts.append("profile     : \(profile.id.uuidString)")
+            parts.append("node name   : \(profile.nodeName)")
+            parts.append("server      : \(profile.serverHost):\(profile.serverPort)")
+        }
+        parts.append("device      : \(UIDevice.current.model) / iOS \(UIDevice.current.systemVersion)")
+
+        parts.append("")
+        parts.append("=== 1. core state (Go) ===")
+        if tunnel.isConnected,
+           let data = await tunnel.send(action: "diag"),
+           let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let text = reply["diag"] as? String, !text.isEmpty {
+            parts.append(prettyJSON(text))
+        } else if runMode == .forward, forwardCore.isRunning {
+            parts.append("forward-only mode: the core runs in this process, "
+                         + "network-extension state is unavailable")
+        } else {
+            parts.append("core state unavailable: the tunnel is not running")
+        }
+
+        parts.append("")
+        parts.append("=== 2. local interfaces ===")
+        parts.append(TunnelXray.renderInterfaces())
+
+        parts.append("")
+        parts.append("=== 3. kernel IPv4 routing table ===")
+        parts.append(TunnelXray.renderRoutes())
+
+        parts.append("")
+        parts.append("=== 4. extension trace (app + extension) ===")
+        let trace = TunnelDiagnostics.tail(profileID: profileID, maxBytes: 96 * 1024)
+        parts.append(trace.isEmpty ? "(empty)" : trace)
+
+        parts.append("")
+        parts.append("=== 5. core log tail ===")
+        if tunnel.isConnected,
+           let data = await tunnel.send(action: "log", payload: ["maxBytes": "196608"]),
+           let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let text = reply["log"] as? String, !text.isEmpty {
+            parts.append(text)
+        } else {
+            parts.append("(unavailable: the tunnel is not running)")
+        }
+
+        let name = "openp2p-diag-\(stamp.replacingOccurrences(of: ":", with: "-")).txt"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        do {
+            try parts.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch {
+            show(error.localizedDescription)
+            return nil
+        }
+    }
+
+    /// Re-indents the core's single-line JSON. A report is read by a person
+    /// first; the raw document is one very long line and nothing in it is
+    /// findable by eye.
+    private func prettyJSON(_ text: String) -> String {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data),
+              let pretty = try? JSONSerialization.data(withJSONObject: object,
+                                                       options: [.prettyPrinted, .sortedKeys]),
+              let rendered = String(data: pretty, encoding: .utf8) else {
+            return text
+        }
+        return rendered
+    }
+
     // MARK: - Helpers
 
     func show(_ message: String) {

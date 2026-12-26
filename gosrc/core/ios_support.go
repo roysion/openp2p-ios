@@ -262,6 +262,316 @@ func IOSStatusJSON() string {
 	return string(b)
 }
 
+// IOSDiagJSON is the diagnostics export: everything the data path decides with,
+// in one document.
+//
+// "The tunnel is up and a host does not answer" has at least five distinct
+// causes and four of them look identical in a log - no membership app, an app
+// with no live tunnel, a route that was never installed, a route installed for
+// the wrong peer, or a packet that reached the peer and was dropped there. Each
+// of those is a separate field below, and the route tree is dumped rather than
+// summarised so a missing entry is visible as a missing entry.
+func IOSDiagJSON() string {
+	type memberView struct {
+		Name      string   `json:"name"`
+		IP        string   `json:"ip"`
+		Resource  string   `json:"resource,omitempty"`
+		Enable    int32    `json:"enable"`
+		ID        uint64   `json:"id"`
+		IsSelf    bool     `json:"isSelf"`
+		WeConnect bool     `json:"weInitiate"`
+		HasApp    bool     `json:"hasApp"`
+		AppName   string   `json:"appName,omitempty"`
+		AppErr    string   `json:"appErr,omitempty"`
+		TunnelNum int      `json:"tunnelNum,omitempty"`
+		LiveTuns  int      `json:"liveTunnels"`
+		LinkModes []string `json:"linkModes,omitempty"`
+		RelayMode []string `json:"relayModes,omitempty"`
+		RelayNode []string `json:"relayNodes,omitempty"`
+		HbAgeMs   []int64  `json:"tunnelHbAgeMs,omitempty"`
+		Rtids     []uint64 `json:"relayTunnelIDs,omitempty"`
+		HasRoute  bool     `json:"overlayRoutePresent"`
+		RouteSpan string   `json:"overlayRouteSpan,omitempty"`
+	}
+	type routeView struct {
+		Span   string `json:"span"`
+		Node   string `json:"node,omitempty"`
+		NodeID uint64 `json:"nodeID,omitempty"`
+	}
+	type tunnelView struct {
+		ID          uint64 `json:"id"`
+		PeerNode    string `json:"peerNode"`
+		LinkMode    string `json:"linkMode,omitempty"`
+		LinkModeWeb string `json:"linkModeWeb,omitempty"`
+		RelayMode   string `json:"relayMode,omitempty"`
+		Active      bool   `json:"active"`
+		Running     bool   `json:"running"`
+		HbAgeMs     int64  `json:"hbAgeMs"`
+		PeerIP      string `json:"peerIP,omitempty"`
+		PeerPort    int    `json:"peerConeNatPort,omitempty"`
+		PeerNatType int    `json:"peerNatType"`
+		PeerVersion string `json:"peerVersion,omitempty"`
+		UnderlaySrv int    `json:"isUnderlayServer"`
+	}
+	type appView struct {
+		ID        uint64 `json:"id"`
+		AppName   string `json:"appName,omitempty"`
+		PeerNode  string `json:"peerNode"`
+		Protocol  string `json:"protocol,omitempty"`
+		SrcPort   int    `json:"srcPort"`
+		IsMemApp  bool   `json:"isSdwanMember"`
+		Enabled   int    `json:"enabled"`
+		Active    bool   `json:"active"`
+		TunnelNum int    `json:"tunnelNum"`
+		Err       string `json:"err,omitempty"`
+	}
+	type netView struct {
+		NodeName        string `json:"nodeName"`
+		NodeID          uint64 `json:"nodeID"`
+		CoreVersion     string `json:"coreVersion"`
+		Online          bool   `json:"online"`
+		LanIP           string `json:"lanIP,omitempty"`
+		PublicIP        string `json:"publicIP,omitempty"`
+		NatType         int    `json:"natType"`
+		HasIPv4         int    `json:"hasIPv4"`
+		HasUPNPOrNATPMP int    `json:"hasUPNPorNATPMP"`
+		IPv6            string `json:"ipv6,omitempty"`
+		ServerHost      string `json:"serverHost,omitempty"`
+		ServerPort      int    `json:"serverPort"`
+		ServerIP        string `json:"serverIP,omitempty"`
+		ControlHbAgeMs  int64  `json:"controlHeartbeatAgeMs"`
+		UpAgeMs         int64  `json:"millisecondsSinceInit"`
+	}
+	type sdwanView struct {
+		Gateway          string       `json:"gateway,omitempty"`
+		VirtualIP        string       `json:"virtualIP,omitempty"`
+		TunnelNum        int32        `json:"tunnelNum"`
+		Mode             string       `json:"mode,omitempty"`
+		CentralNode      string       `json:"centralNode,omitempty"`
+		ForceRelay       int32        `json:"forceRelay"`
+		MTU              int32        `json:"mtu"`
+		TunErr           string       `json:"tunErr,omitempty"`
+		TunStarted       bool         `json:"tunStarted"`
+		Members          []memberView `json:"members"`
+		OverlayRoute     []routeView  `json:"internalRoute"`
+		SysRoute         []routeView  `json:"sysRoute"`
+		RouteMissNoRoute uint64       `json:"routeMissNoRoute"`
+		RouteMissNoApp   uint64       `json:"routeMissNoApp"`
+	}
+	type diagDoc struct {
+		GeneratedAt string       `json:"generatedAt"`
+		Network     netView      `json:"network"`
+		SDWAN       sdwanView    `json:"sdwan"`
+		Apps        []appView    `json:"apps"`
+		Tunnels     []tunnelView `json:"tunnels"`
+	}
+
+	out := diagDoc{
+		GeneratedAt: time.Now().Format(time.RFC3339),
+		Apps:        []appView{},
+		Tunnels:     []tunnelView{},
+		Network: netView{
+			NodeName:        gConf.Network.Node,
+			NodeID:          gConf.nodeID(),
+			CoreVersion:     OpenP2PVersion,
+			LanIP:           gConf.Network.localIP,
+			PublicIP:        gConf.Network.publicIP,
+			NatType:         gConf.Network.natType,
+			HasIPv4:         gConf.Network.hasIPv4,
+			HasUPNPOrNATPMP: gConf.Network.hasUPNPorNATPMP,
+			IPv6:            gConf.IPv6(),
+			ServerHost:      gConf.Network.ServerHost,
+			ServerPort:      gConf.Network.ServerPort,
+			ServerIP:        gConf.Network.ServerIP,
+		},
+	}
+
+	sdwan := gConf.getSDWAN()
+	out.SDWAN = sdwanView{
+		Gateway:      sdwan.Gateway,
+		TunnelNum:    sdwan.TunnelNum,
+		Mode:         sdwan.Mode,
+		CentralNode:  sdwan.CentralNode,
+		ForceRelay:   sdwan.ForceRelay,
+		MTU:          sdwan.Mtu,
+		Members:      []memberView{},
+		OverlayRoute: []routeView{},
+		SysRoute:     []routeView{},
+	}
+
+	if GNetwork != nil {
+		out.Network.Online = GNetwork.online
+		if !GNetwork.hbTime.IsZero() {
+			out.Network.ControlHbAgeMs = time.Since(GNetwork.hbTime).Milliseconds()
+		}
+		if !GNetwork.initTime.IsZero() {
+			out.Network.UpAgeMs = time.Since(GNetwork.initTime).Milliseconds()
+		}
+	}
+
+	if GNetwork != nil && GNetwork.sdwan != nil {
+		s := GNetwork.sdwan
+		out.SDWAN.TunErr = s.tunErr
+		out.SDWAN.TunStarted = s.tun != nil
+		if s.virtualIP != nil {
+			out.SDWAN.VirtualIP = s.virtualIP.String()
+		}
+		out.SDWAN.RouteMissNoRoute = routeMissInternal.Load()
+		out.SDWAN.RouteMissNoApp = routeMissApp.Load()
+
+		s.sysRoute.Range(func(_, v interface{}) bool {
+			if n, ok := v.(*sdwanNode); ok && n != nil {
+				out.SDWAN.SysRoute = append(out.SDWAN.SysRoute,
+					routeView{Span: n.name, Node: n.name, NodeID: n.id})
+			}
+			return true
+		})
+
+		// Dump the tree directly. It merges overlapping spans on insert, so the
+		// entries below are the actual answer the router gives for every packet -
+		// not a restatement of what the membership intended.
+		if it := s.internalRoute; it != nil && it.tree != nil {
+			it.treeMtx.RLock()
+			iter := it.tree.Iterator()
+			for iter.Next() {
+				minIP, okMin := iter.Key().(uint32)
+				tv, okVal := iter.Value().(*IPTreeValue)
+				if !okMin || !okVal || tv == nil {
+					continue
+				}
+				r := routeView{Span: uint32ToIPString(minIP) + "-" + uint32ToIPString(tv.maxIP)}
+				if n, ok := tv.v.(*sdwanNode); ok && n != nil {
+					r.Node, r.NodeID = n.name, n.id
+				}
+				out.SDWAN.OverlayRoute = append(out.SDWAN.OverlayRoute, r)
+			}
+			it.treeMtx.RUnlock()
+		}
+
+		selfID := gConf.nodeID()
+		for _, node := range sdwan.Nodes {
+			if node == nil {
+				continue
+			}
+			nid := NodeNameToID(node.Name)
+			mv := memberView{
+				Name:      node.Name,
+				IP:        node.IP,
+				Resource:  node.Resource,
+				Enable:    node.Enable,
+				ID:        nid,
+				IsSelf:    node.Name == gConf.Network.Node,
+				WeConnect: selfID > nid,
+			}
+			if ipNum, err := inetAtoN(node.IP); err == nil {
+				if v, ok := s.internalRoute.Load(ipNum); ok {
+					if n, ok := v.(*sdwanNode); ok && n != nil {
+						mv.HasRoute = true
+						mv.RouteSpan = node.IP + " -> " + n.name
+					}
+				}
+			}
+			if a, ok := GNetwork.apps.Load(nid); ok {
+				app, ok := a.(*p2pApp)
+				if ok && app != nil {
+					mv.HasApp = true
+					mv.AppName = app.config.AppName
+					mv.AppErr = app.config.errMsg
+					mv.TunnelNum = app.tunnelNum
+					if app.IsActive() {
+						mv.LiveTuns++
+					}
+					for i := 0; i < app.tunnelNum; i++ {
+						linkMode, relayMode, relayNode := "", "", ""
+						hbAge := int64(-1)
+						rtid := uint64(0)
+						if i < len(app.relayMode) {
+							relayMode = app.relayMode[i]
+						}
+						if i < len(app.relayNode) {
+							relayNode = app.relayNode[i]
+						}
+						if i < len(app.rtid) {
+							rtid = app.rtid[i]
+						}
+						if t := app.Tunnel(i); t != nil {
+							linkMode = t.linkModeWeb
+							if linkMode == "" {
+								linkMode = t.config.linkMode
+							}
+							t.hbMtx.Lock()
+							if !t.hbTime.IsZero() {
+								hbAge = time.Since(t.hbTime).Milliseconds()
+							}
+							t.hbMtx.Unlock()
+						}
+						mv.LinkModes = append(mv.LinkModes, linkMode)
+						mv.RelayMode = append(mv.RelayMode, relayMode)
+						mv.RelayNode = append(mv.RelayNode, relayNode)
+						mv.HbAgeMs = append(mv.HbAgeMs, hbAge)
+						mv.Rtids = append(mv.Rtids, rtid)
+					}
+				}
+			}
+			out.SDWAN.Members = append(out.SDWAN.Members, mv)
+		}
+
+		GNetwork.allTunnels.Range(func(_, v interface{}) bool {
+			t, ok := v.(*P2PTunnel)
+			if !ok || t == nil {
+				return true
+			}
+			tv := tunnelView{
+				ID:          t.id,
+				PeerNode:    t.config.PeerNode,
+				LinkMode:    t.config.linkMode,
+				LinkModeWeb: t.linkModeWeb,
+				RelayMode:   t.config.relayMode,
+				Active:      t.isActive(),
+				Running:     t.isRuning(),
+				PeerIP:      t.config.peerIP,
+				PeerPort:    t.config.peerConeNatPort,
+				PeerNatType: t.config.peerNatType,
+				PeerVersion: t.config.peerVersion,
+				UnderlaySrv: t.config.isUnderlayServer,
+			}
+			t.hbMtx.Lock()
+			if !t.hbTime.IsZero() {
+				tv.HbAgeMs = time.Since(t.hbTime).Milliseconds()
+			}
+			t.hbMtx.Unlock()
+			out.Tunnels = append(out.Tunnels, tv)
+			return true
+		})
+
+		GNetwork.apps.Range(func(_, v interface{}) bool {
+			app, ok := v.(*p2pApp)
+			if !ok || app == nil {
+				return true
+			}
+			out.Apps = append(out.Apps, appView{
+				ID:        app.id,
+				AppName:   app.config.AppName,
+				PeerNode:  app.config.PeerNode,
+				Protocol:  app.config.Protocol,
+				SrcPort:   app.config.SrcPort,
+				IsMemApp:  app.config.SrcPort == 0,
+				Enabled:   app.config.Enabled,
+				Active:    app.IsActive(),
+				TunnelNum: app.tunnelNum,
+				Err:       app.config.errMsg,
+			})
+			return true
+		})
+	}
+
+	b, err := json.Marshal(out)
+	if err != nil {
+		return `{"error":"` + err.Error() + `"}`
+	}
+	return string(b)
+}
+
 // IOSAppsJSON lists user-defined port forwards with their live link state.
 func IOSAppsJSON() string {
 	type appView struct {

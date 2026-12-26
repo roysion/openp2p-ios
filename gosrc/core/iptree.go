@@ -128,6 +128,40 @@ func (iptree *IPTree) Size() int {
 	return iptree.tree.Size()
 }
 
+// Dump returns every range held by the tree as "minIP-maxIP", in ascending
+// order.
+//
+// This is the only honest answer to "is the route there?". The tree decides
+// every overlay packet, so a diagnostics export that lists a member without the
+// matching range proves the router never installed it - which looks identical,
+// from the outside, to a packet that never arrived.
+func (iptree *IPTree) Dump() []string {
+	if iptree == nil || iptree.tree == nil {
+		return nil
+	}
+	iptree.treeMtx.RLock()
+	defer iptree.treeMtx.RUnlock()
+	out := make([]string, 0, iptree.tree.Size())
+	it := iptree.tree.Iterator()
+	for it.Next() {
+		minIP, ok := it.Key().(uint32)
+		if !ok {
+			continue
+		}
+		tv, ok := it.Value().(*IPTreeValue)
+		if !ok || tv == nil {
+			continue
+		}
+		out = append(out, uint32ToIPString(minIP)+"-"+uint32ToIPString(tv.maxIP))
+	}
+	return out
+}
+
+// uint32ToIPString renders the same uint32 layout the tree stores.
+func uint32ToIPString(v uint32) string {
+	return net.IPv4(byte(v>>24), byte(v>>16), byte(v>>8), byte(v)).String()
+}
+
 func (iptree *IPTree) Print() {
 	iptree.treeMtx.RLock()
 	defer iptree.treeMtx.RUnlock()
